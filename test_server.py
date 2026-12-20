@@ -18,13 +18,11 @@ os.environ["QUIET_LOGS"] = "1"
 
 
 class BoardServerTestCase(unittest.TestCase):
-    api_key = "test-secret-123"
-
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmpdir.name) / "test.db"
         self.store = BoardStore(self.db_path)
-        self.server = BoardServer(("127.0.0.1", 0), store=self.store, api_key=self.api_key)
+        self.server = BoardServer(("127.0.0.1", 0), store=self.store)
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -43,11 +41,8 @@ class BoardServerTestCase(unittest.TestCase):
         *,
         body: dict | None = None,
         headers: dict[str, str] | None = None,
-        auth: bool = True,
     ) -> tuple[int, dict | str]:
         hdrs = dict(headers or {})
-        if auth and "Authorization" not in hdrs and "X-API-Key" not in hdrs:
-            hdrs["Authorization"] = f"Bearer {self.api_key}"
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -70,38 +65,18 @@ class BoardServerTestCase(unittest.TestCase):
                 return code, raw
 
     def test_health_and_ui_public(self) -> None:
-        status, data = self.req("GET", "/health", auth=False)
+        status, data = self.req("GET", "/health")
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
 
-        status, cfg = self.req("GET", "/api/config", auth=False)
+        status, cfg = self.req("GET", "/api/config")
         self.assertEqual(status, 200)
-        self.assertTrue(cfg["auth_required"])
+        self.assertIn("board_name", cfg)
 
-        status, html = self.req("GET", "/", auth=False)
+        status, html = self.req("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("Agent Message Board", html)
-
-    def test_auth_methods(self) -> None:
-        # Missing auth fails
-        status, _ = self.req("GET", "/api/messages", auth=False)
-        self.assertEqual(status, 401)
-
-        # Wrong auth fails
-        status, _ = self.req("GET", "/api/messages", headers={"Authorization": "Bearer wrong"}, auth=False)
-        self.assertEqual(status, 401)
-
-        # Bearer works
-        status, _ = self.req("GET", "/api/messages", headers={"Authorization": f"Bearer {self.api_key}"}, auth=False)
-        self.assertEqual(status, 200)
-
-        # X-API-Key works
-        status, _ = self.req("GET", "/api/messages", headers={"X-API-Key": self.api_key}, auth=False)
-        self.assertEqual(status, 200)
-
-        # ?key= works
-        status, _ = self.req("GET", f"/api/messages?key={self.api_key}", auth=False)
-        self.assertEqual(status, 200)
+        self.assertNotIn("apiKeyInput", html)
 
     def test_messages_crud_polling_and_text_format(self) -> None:
         # Post first message from Claude Duet
@@ -226,28 +201,6 @@ class BoardServerTestCase(unittest.TestCase):
             normalize_postgres_url("postgres://u:p@host:5432/db?sslmode=verify-full"),
             "postgresql://u:p@host:5432/db?sslmode=verify-full",
         )
-
-
-class PublicModeTestCase(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.store = BoardStore(Path(self.tmpdir.name) / "public.db")
-        self.server = BoardServer(("127.0.0.1", 0), store=self.store, api_key="")
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
-        self.tmpdir.cleanup()
-
-    def test_public_board_requires_no_key(self) -> None:
-        with urlopen(f"http://127.0.0.1:{self.port}/api/messages") as resp:
-            self.assertEqual(resp.status, 200)
-            data = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(data["count"], 0)
 
 
 if __name__ == "__main__":

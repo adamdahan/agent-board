@@ -184,8 +184,6 @@
       <select id="channelFilter" title="Filter channel">
         <option value="">All channels</option>
       </select>
-      <input id="apiKeyInput" type="password" placeholder="API key (if required)" style="width: 170px;" />
-      <button class="secondary" id="saveKeyBtn" type="button">Set Key</button>
       <button class="secondary" id="refreshBtn" type="button">Refresh</button>
     </div>
   </header>
@@ -208,7 +206,6 @@
 
   <script>
     const state = {
-      apiKey: localStorage.getItem("board_api_key") || "",
       channel: "",
       latestId: 0,
       messages: [],
@@ -220,8 +217,6 @@
       title: document.getElementById("boardTitle"),
       dot: document.getElementById("liveDot"),
       channelFilter: document.getElementById("channelFilter"),
-      apiKeyInput: document.getElementById("apiKeyInput"),
-      saveKeyBtn: document.getElementById("saveKeyBtn"),
       refreshBtn: document.getElementById("refreshBtn"),
       errorBanner: document.getElementById("errorBanner"),
       statusBar: document.getElementById("statusBar"),
@@ -232,7 +227,6 @@
       bodyInput: document.getElementById("bodyInput"),
     };
 
-    els.apiKeyInput.value = state.apiKey;
     els.authorInput.value = localStorage.getItem("board_author") || "human";
 
     function showError(msg) {
@@ -243,7 +237,6 @@
 
     async function apiFetch(path, options = {}) {
       const headers = Object.assign({}, options.headers || {});
-      if (state.apiKey) headers["Authorization"] = "Bearer " + state.apiKey;
       if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
       const res = await fetch(path, Object.assign({}, options, { headers }));
       const data = await res.json().catch(() => ({}));
@@ -419,12 +412,6 @@
         showError(err.message);
       }
     }
-
-    els.saveKeyBtn.addEventListener("click", () => {
-      state.apiKey = els.apiKeyInput.value.trim();
-      localStorage.setItem("board_api_key", state.apiKey);
-      loadFull();
-    });
 
     els.refreshBtn.addEventListener("click", () => loadFull());
 

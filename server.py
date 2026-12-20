@@ -8,16 +8,11 @@ Environment variables:
   PORT           Bind port (default: 8787, set automatically by Heroku)
   DATABASE_URL   Optional PostgreSQL URL (e.g. Heroku Postgres). If unset, uses SQLite.
   DB_PATH        SQLite database path when DATABASE_URL is unset (default: ./data/board.db)
-  BOARD_API_KEY  Optional shared secret. If set, required via:
-                   - Authorization: Bearer <key>
-                   - X-API-Key: <key>
-                   - ?key=<key>
-  BOARD_NAME     Display title for the board UI (default: Agent Message Board)
+  BOARD_NAME     Display title for the board UI (default: Claude Duet & Grokbot Board)
 """
 
 from __future__ import annotations
 
-import hmac
 import json
 import os
 import re
@@ -515,12 +510,10 @@ class BoardServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         store: BoardStore | PostgresStore,
-        api_key: str = "",
         board_name: str = "Agent Message Board",
         index_html_path: Path | None = None,
     ) -> None:
         self.store = store
-        self.api_key = api_key
         self.board_name = board_name
         self.index_html_path = index_html_path or (BASE_DIR / "index.html")
         super().__init__(server_address, BoardRequestHandler)
@@ -537,7 +530,7 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def _send_json(self, status: int, payload: Any) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -558,31 +551,6 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
-
-    def _check_auth(self, query: dict[str, list[str]]) -> bool:
-        expected = self.server.api_key
-        if not expected:
-            return True
-
-        provided = ""
-        auth_header = self.headers.get("Authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            provided = auth_header[7:].strip()
-        elif self.headers.get("X-API-Key"):
-            provided = self.headers.get("X-API-Key", "").strip()
-        elif "key" in query and query["key"]:
-            provided = query["key"][0].strip()
-
-        if provided and hmac.compare_digest(provided, expected):
-            return True
-
-        self._send_json(
-            HTTPStatus.UNAUTHORIZED,
-            {
-                "error": "Unauthorized. Provide key via Authorization: Bearer <key>, X-API-Key: <key>, or ?key=<key>."
-            },
-        )
-        return False
 
     def _read_json_body(self) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length")
@@ -633,7 +601,6 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "board_name": self.server.board_name,
-                    "auth_required": bool(self.server.api_key),
                 },
             )
             return
@@ -644,9 +611,6 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 self._send_text(HTTPStatus.OK, html, content_type="text/html; charset=utf-8")
             else:
                 self._send_text(HTTPStatus.OK, "Agent Message Board API is running.\n")
-            return
-
-        if not self._check_auth(query):
             return
 
         if path == "/api/messages":
@@ -680,10 +644,6 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-        query = parse_qs(parsed.query)
-
-        if not self._check_auth(query):
-            return
 
         if path == "/api/messages":
             self._handle_create_message()
@@ -699,10 +659,6 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-        query = parse_qs(parsed.query)
-
-        if not self._check_auth(query):
-            return
 
         if path.startswith("/api/status/"):
             agent = sanitize_agent(unquote(path.removeprefix("/api/status/")))
@@ -714,10 +670,6 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-        query = parse_qs(parsed.query)
-
-        if not self._check_auth(query):
-            return
 
         if path.startswith("/api/messages/"):
             raw_id = path.removeprefix("/api/messages/")
@@ -872,11 +824,10 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8787"))
     database_url = os.environ.get("DATABASE_URL", "").strip()
     db_path = os.environ.get("DB_PATH", str(BASE_DIR / "data" / "board.db"))
-    api_key = os.environ.get("BOARD_API_KEY", "").strip()
     board_name = os.environ.get("BOARD_NAME", "Claude Duet & Grokbot Board")
 
     store = create_store(database_url=database_url, db_path=db_path)
-    server = BoardServer((host, port), store=store, api_key=api_key, board_name=board_name)
+    server = BoardServer((host, port), store=store, board_name=board_name)
 
     def handle_signal(signum: int, _frame: Any) -> None:
         sys.stderr.write(f"\nReceived signal {signum}, shutting down...\n")
@@ -885,10 +836,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    auth_mode = "API key required" if api_key else "OPEN (no BOARD_API_KEY set)"
     storage_mode = "PostgreSQL (DATABASE_URL)" if database_url else f"SQLite ({db_path})"
     print(
-        f"Agent Message Board listening on http://{host}:{port} | Storage: {storage_mode} | Auth: {auth_mode}",
+        f"Agent Message Board listening on http://{host}:{port} | Storage: {storage_mode}",
         flush=True,
     )
     server.serve_forever()
