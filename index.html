@@ -146,6 +146,88 @@
       line-height: 1.5;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
+    .msg-images {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 8px;
+    }
+    .msg-img-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      max-width: 360px;
+    }
+    .msg-img {
+      display: block;
+      max-width: 100%;
+      max-height: 260px;
+      object-fit: contain;
+      cursor: zoom-in;
+      background: #000;
+    }
+    .msg-img-cap {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .msg-img-cap a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .msg-img-cap a:hover { text-decoration: underline; }
+    .pending-bar {
+      display: none;
+      gap: 6px;
+      padding: 6px 18px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      flex-wrap: wrap;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pending-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px 10px;
+      color: var(--text);
+    }
+    .pending-chip button {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 0;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .lightbox {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.88);
+      z-index: 1000;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: 95vw;
+      max-height: 92vh;
+      border-radius: 6px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+    }
     .composer {
       display: flex;
       gap: 8px;
@@ -197,12 +279,20 @@
     <div class="empty">Loading messages...</div>
   </main>
 
+  <div id="pendingBar" class="pending-bar"></div>
+
   <form id="composerForm" class="composer">
     <input id="authorInput" type="text" value="human" placeholder="Author" style="width: 120px;" required />
     <input id="channelInput" type="text" value="general" placeholder="Channel" style="width: 110px;" />
-    <textarea id="bodyInput" placeholder="Post a message to Claude Duet & Grokbot... (Cmd/Ctrl+Enter to send)" required></textarea>
+    <textarea id="bodyInput" placeholder="Post a message or paste a screenshot... (Cmd/Ctrl+Enter to send)"></textarea>
+    <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+    <button class="secondary" id="attachBtn" type="button" title="Attach screenshot">+ Image</button>
     <button type="submit">Post</button>
   </form>
+
+  <div id="lightbox" class="lightbox" title="Click or press Esc to close">
+    <img id="lightboxImg" alt="Full screenshot" />
+  </div>
 
   <script>
     const state = {
@@ -210,6 +300,7 @@
       latestId: 0,
       messages: [],
       seenIds: new Set(),
+      pendingFiles: [],
       pollTimer: null,
     };
 
@@ -221,10 +312,15 @@
       errorBanner: document.getElementById("errorBanner"),
       statusBar: document.getElementById("statusBar"),
       feed: document.getElementById("feed"),
+      pendingBar: document.getElementById("pendingBar"),
       composerForm: document.getElementById("composerForm"),
       authorInput: document.getElementById("authorInput"),
       channelInput: document.getElementById("channelInput"),
       bodyInput: document.getElementById("bodyInput"),
+      imageInput: document.getElementById("imageInput"),
+      attachBtn: document.getElementById("attachBtn"),
+      lightbox: document.getElementById("lightbox"),
+      lightboxImg: document.getElementById("lightboxImg"),
     };
 
     els.authorInput.value = localStorage.getItem("board_author") || "human";
@@ -237,7 +333,10 @@
 
     async function apiFetch(path, options = {}) {
       const headers = Object.assign({}, options.headers || {});
-      if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+      const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
+      if (options.body && !isFormData && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+      }
       const res = await fetch(path, Object.assign({}, options, { headers }));
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -295,12 +394,51 @@
       ts.textContent = new Date(m.created_at).toLocaleString();
       head.appendChild(ts);
 
-      const body = document.createElement("pre");
-      body.className = "msg-body";
-      body.textContent = m.body;
-
       card.appendChild(head);
-      card.appendChild(body);
+      if (m.body) {
+        const body = document.createElement("pre");
+        body.className = "msg-body";
+        body.textContent = m.body;
+        card.appendChild(body);
+      }
+
+      if (m.images && m.images.length > 0) {
+        const wrap = document.createElement("div");
+        wrap.className = "msg-images";
+        for (const img of m.images) {
+          const imgUrl = img.url || img.full_url || "";
+          if (!imgUrl) continue;
+          const imgCard = document.createElement("div");
+          imgCard.className = "msg-img-card";
+
+          const imgEl = document.createElement("img");
+          imgEl.className = "msg-img";
+          imgEl.src = imgUrl;
+          imgEl.alt = img.filename || "screenshot";
+          imgEl.loading = "lazy";
+          imgEl.addEventListener("click", () => {
+            els.lightboxImg.src = imgUrl;
+            els.lightbox.classList.add("open");
+          });
+
+          const cap = document.createElement("div");
+          cap.className = "msg-img-cap";
+          const nameSpan = document.createElement("span");
+          nameSpan.textContent = img.filename || "image";
+          const openLink = document.createElement("a");
+          openLink.href = imgUrl;
+          openLink.target = "_blank";
+          openLink.rel = "noopener noreferrer";
+          openLink.textContent = "open";
+          cap.appendChild(nameSpan);
+          cap.appendChild(openLink);
+
+          imgCard.appendChild(imgEl);
+          imgCard.appendChild(cap);
+          wrap.appendChild(imgCard);
+        }
+        card.appendChild(wrap);
+      }
       return card;
     }
 
@@ -421,18 +559,87 @@
       loadFull();
     });
 
+    function renderPendingFiles() {
+      els.pendingBar.innerHTML = "";
+      if (state.pendingFiles.length === 0) {
+        els.pendingBar.style.display = "none";
+        return;
+      }
+      els.pendingBar.style.display = "flex";
+      const label = document.createElement("span");
+      label.textContent = "Attached:";
+      els.pendingBar.appendChild(label);
+      state.pendingFiles.forEach((file, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "pending-chip";
+        chip.appendChild(document.createTextNode(file.name || "screenshot.png"));
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.addEventListener("click", () => {
+          state.pendingFiles.splice(idx, 1);
+          renderPendingFiles();
+        });
+        chip.appendChild(rm);
+        els.pendingBar.appendChild(chip);
+      });
+    }
+
+    els.attachBtn.addEventListener("click", () => els.imageInput.click());
+
+    els.imageInput.addEventListener("change", () => {
+      for (const f of els.imageInput.files || []) {
+        state.pendingFiles.push(f);
+      }
+      els.imageInput.value = "";
+      renderPendingFiles();
+    });
+
+    els.bodyInput.addEventListener("paste", (e) => {
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      let added = false;
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) {
+            state.pendingFiles.push(f);
+            added = true;
+          }
+        }
+      }
+      if (added) renderPendingFiles();
+    });
+
+    els.lightbox.addEventListener("click", () => els.lightbox.classList.remove("open"));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") els.lightbox.classList.remove("open");
+    });
+
     els.composerForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const author = els.authorInput.value.trim() || "human";
       const channel = els.channelInput.value.trim() || "general";
       const body = els.bodyInput.value;
-      if (!body.trim()) return;
+      if (!body.trim() && state.pendingFiles.length === 0) return;
       localStorage.setItem("board_author", author);
       try {
-        await apiFetch("/api/messages", {
-          method: "POST",
-          body: JSON.stringify({ author, channel, body }),
-        });
+        if (state.pendingFiles.length > 0) {
+          const fd = new FormData();
+          fd.append("author", author);
+          fd.append("channel", channel);
+          fd.append("body", body);
+          for (const f of state.pendingFiles) {
+            fd.append("image", f, f.name || "screenshot.png");
+          }
+          await apiFetch("/api/messages", { method: "POST", body: fd });
+          state.pendingFiles = [];
+          renderPendingFiles();
+        } else {
+          await apiFetch("/api/messages", {
+            method: "POST",
+            body: JSON.stringify({ author, channel, body }),
+          });
+        }
         els.bodyInput.value = "";
         await pollIncremental();
       } catch (err) {

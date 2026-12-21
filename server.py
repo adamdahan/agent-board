@@ -13,9 +13,11 @@ Environment variables:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import secrets
 import signal
 import sqlite3
 import sys
@@ -26,11 +28,20 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-MAX_BODY_BYTES = 256 * 1024  # 256 KB max request payload
+MAX_BODY_BYTES = 256 * 1024  # 256 KB max JSON payload
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB max image / multipart upload
 MAX_MESSAGE_CHARS = 100_000
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 BASE_DIR = Path(__file__).resolve().parent
+
+ALLOWED_IMAGE_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 
 
 def utc_now() -> str:
@@ -48,6 +59,121 @@ def sanitize_agent(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     return raw.strip()[:64]
+
+
+def detect_image_type(data: bytes, declared_type: str = "") -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    cleaned = declared_type.split(";")[0].strip().lower()
+    if cleaned == "image/jpg":
+        return "image/jpeg"
+    if cleaned in ALLOWED_IMAGE_TYPES:
+        return cleaned
+    return None
+
+
+def sanitize_filename(raw: str, content_type: str) -> str:
+    ext = ALLOWED_IMAGE_TYPES.get(content_type, ".png")
+    name = os.path.basename((raw or "").strip())
+    name = re.sub(r"[^a-zA-Z0-9._-]+", "-", name).strip(".-")
+    if not name:
+        return f"screenshot{ext}"
+    if "." not in name:
+        name = f"{name}{ext}"
+    return name[:120]
+
+
+def decode_base64_image(raw_b64: str, filename: str = "", declared_type: str = "") -> tuple[bytes, str, str]:
+    text = (raw_b64 or "").strip()
+    if text.startswith("data:"):
+        header, _, b64_part = text.partition(",")
+        if ";base64" not in header:
+            raise ValueError("Data URL must be base64-encoded")
+        mime = header[5:].split(";")[0].strip()
+        if mime and not declared_type:
+            declared_type = mime
+        text = b64_part
+    try:
+        data = base64.b64decode(text, validate=False)
+    except Exception as exc:
+        raise ValueError(f"Invalid base64 image data: {exc}") from exc
+    if not data:
+        raise ValueError("Image data is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"Image exceeds max size of {MAX_UPLOAD_BYTES} bytes")
+    ctype = detect_image_type(data, declared_type)
+    if not ctype:
+        raise ValueError("Unsupported image type. Allowed: PNG, JPEG, WebP, GIF")
+    return data, ctype, sanitize_filename(filename, ctype)
+
+
+def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
+    match = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', content_type, flags=re.IGNORECASE)
+    if not match:
+        raise ValueError("Missing multipart boundary")
+    boundary = (match.group(1) or match.group(2)).encode("latin-1")
+    delimiter = b"--" + boundary
+    raw_parts = body.split(delimiter)
+
+    fields: dict[str, list[str]] = {}
+    files: list[dict[str, Any]] = []
+
+    for part in raw_parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        elif part.endswith(b"\n"):
+            part = part[:-1]
+
+        sep_idx = part.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep_idx == -1:
+            sep_idx = part.find(b"\n\n")
+            sep_len = 2
+        if sep_idx == -1:
+            continue
+
+        header_block = part[:sep_idx].decode("latin-1", errors="replace")
+        payload = part[sep_idx + sep_len :]
+
+        part_headers: dict[str, str] = {}
+        for line in header_block.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                part_headers[k.strip().lower()] = v.strip()
+
+        disp = part_headers.get("content-disposition", "")
+        name_m = re.search(r'name="([^"]+)"', disp)
+        if not name_m:
+            continue
+        field_name = name_m.group(1)
+        file_m = re.search(r'filename="([^"]*)"', disp)
+        part_ct = part_headers.get("content-type", "")
+
+        if file_m is not None or part_ct.lower().startswith("image/"):
+            files.append(
+                {
+                    "field": field_name,
+                    "filename": file_m.group(1) if file_m else "",
+                    "content_type": part_ct,
+                    "data": payload,
+                }
+            )
+        else:
+            fields.setdefault(field_name, []).append(payload.decode("utf-8", errors="replace"))
+
+    return fields, files
 
 
 class BoardStore:
@@ -76,6 +202,7 @@ class BoardStore:
                     reply_to INTEGER,
                     tags TEXT NOT NULL DEFAULT '[]',
                     meta TEXT NOT NULL DEFAULT '{}',
+                    images TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_channel_id
@@ -90,11 +217,24 @@ class BoardStore:
                     note TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS attachments (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    data BLOB NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "images" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+        raw_images = row["images"] if "images" in row.keys() else "[]"
         return {
             "id": row["id"],
             "channel": row["channel"],
@@ -103,6 +243,60 @@ class BoardStore:
             "reply_to": row["reply_to"],
             "tags": json.loads(row["tags"]),
             "meta": json.loads(row["meta"]),
+            "images": json.loads(raw_images or "[]"),
+            "created_at": row["created_at"],
+        }
+
+    def save_image(self, *, filename: str, content_type: str, data: bytes) -> dict[str, Any]:
+        img_id = secrets.token_hex(8)
+        created_at = utc_now()
+        size_bytes = len(data)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO attachments (id, filename, content_type, size_bytes, data, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (img_id, filename, content_type, size_bytes, sqlite3.Binary(data), created_at),
+            )
+        return {
+            "id": img_id,
+            "filename": filename,
+            "content_type": content_type,
+            "size_bytes": size_bytes,
+            "url": f"/api/images/{img_id}",
+            "created_at": created_at,
+        }
+
+    def get_image(self, img_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM attachments WHERE id = ?", (img_id,)).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "filename": row["filename"],
+            "content_type": row["content_type"],
+            "size_bytes": row["size_bytes"],
+            "data": bytes(row["data"]),
+            "url": f"/api/images/{row['id']}",
+            "created_at": row["created_at"],
+        }
+
+    def get_image_meta(self, img_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, filename, content_type, size_bytes, created_at FROM attachments WHERE id = ?",
+                (img_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "filename": row["filename"],
+            "content_type": row["content_type"],
+            "size_bytes": row["size_bytes"],
+            "url": f"/api/images/{row['id']}",
             "created_at": row["created_at"],
         }
 
@@ -115,17 +309,19 @@ class BoardStore:
         reply_to: int | None = None,
         tags: list[str] | None = None,
         meta: dict[str, Any] | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         created_at = utc_now()
         tags_json = json.dumps(tags or [])
         meta_json = json.dumps(meta or {})
+        images_json = json.dumps(images or [])
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO messages (channel, author, body, reply_to, tags, meta, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (channel, author, body, reply_to, tags, meta, images, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (channel, author, body, reply_to, tags_json, meta_json, created_at),
+                (channel, author, body, reply_to, tags_json, meta_json, images_json, created_at),
             )
             msg_id = cur.lastrowid
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
@@ -301,8 +497,11 @@ class PostgresStore:
                         reply_to INTEGER,
                         tags JSONB NOT NULL DEFAULT '[]'::jsonb,
                         meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        images JSONB NOT NULL DEFAULT '[]'::jsonb,
                         created_at TEXT NOT NULL
                     );
+                    ALTER TABLE messages
+                        ADD COLUMN IF NOT EXISTS images JSONB NOT NULL DEFAULT '[]'::jsonb;
                     CREATE INDEX IF NOT EXISTS idx_messages_channel_id
                         ON messages(channel, id);
                     CREATE INDEX IF NOT EXISTS idx_messages_author
@@ -315,6 +514,15 @@ class PostgresStore:
                         note TEXT NOT NULL DEFAULT '',
                         updated_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS attachments (
+                        id TEXT PRIMARY KEY,
+                        filename TEXT NOT NULL,
+                        content_type TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        data BYTEA NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
                     """
                 )
 
@@ -322,6 +530,7 @@ class PostgresStore:
     def _row_to_message(row: dict[str, Any]) -> dict[str, Any]:
         tags = row["tags"]
         meta = row["meta"]
+        images = row.get("images", [])
         return {
             "id": int(row["id"]),
             "channel": row["channel"],
@@ -330,6 +539,65 @@ class PostgresStore:
             "reply_to": row["reply_to"],
             "tags": json.loads(tags) if isinstance(tags, str) else list(tags or []),
             "meta": json.loads(meta) if isinstance(meta, str) else dict(meta or {}),
+            "images": json.loads(images) if isinstance(images, str) else list(images or []),
+            "created_at": row["created_at"],
+        }
+
+    def save_image(self, *, filename: str, content_type: str, data: bytes) -> dict[str, Any]:
+        img_id = secrets.token_hex(8)
+        created_at = utc_now()
+        size_bytes = len(data)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO attachments (id, filename, content_type, size_bytes, data, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (img_id, filename, content_type, size_bytes, data, created_at),
+                )
+        return {
+            "id": img_id,
+            "filename": filename,
+            "content_type": content_type,
+            "size_bytes": size_bytes,
+            "url": f"/api/images/{img_id}",
+            "created_at": created_at,
+        }
+
+    def get_image(self, img_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM attachments WHERE id = %s", (img_id,))
+                row = cur.fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "filename": row["filename"],
+            "content_type": row["content_type"],
+            "size_bytes": int(row["size_bytes"]),
+            "data": bytes(row["data"]),
+            "url": f"/api/images/{row['id']}",
+            "created_at": row["created_at"],
+        }
+
+    def get_image_meta(self, img_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, filename, content_type, size_bytes, created_at FROM attachments WHERE id = %s",
+                    (img_id,),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "filename": row["filename"],
+            "content_type": row["content_type"],
+            "size_bytes": int(row["size_bytes"]),
+            "url": f"/api/images/{row['id']}",
             "created_at": row["created_at"],
         }
 
@@ -342,14 +610,15 @@ class PostgresStore:
         reply_to: int | None = None,
         tags: list[str] | None = None,
         meta: dict[str, Any] | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         created_at = utc_now()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO messages (channel, author, body, reply_to, tags, meta, created_at)
-                    VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s)
+                    INSERT INTO messages (channel, author, body, reply_to, tags, meta, images, created_at)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s)
                     RETURNING *
                     """,
                     (
@@ -359,6 +628,7 @@ class PostgresStore:
                         reply_to,
                         json.dumps(tags or []),
                         json.dumps(meta or {}),
+                        json.dumps(images or []),
                         created_at,
                     ),
                 )
@@ -552,7 +822,30 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _base_url(self) -> str:
+        host = self.headers.get("Host", "").strip()
+        if not host:
+            return ""
+        proto = self.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip() or "http"
+        return f"{proto}://{host}"
+
+    def _enrich_image(self, img: dict[str, Any]) -> dict[str, Any]:
+        out = dict(img)
+        url = out.get("url", "")
+        if url.startswith("/"):
+            base = self._base_url()
+            if base:
+                out["full_url"] = f"{base}{url}"
+        elif url:
+            out.setdefault("full_url", url)
+        return out
+
+    def _enrich_message(self, msg: dict[str, Any]) -> dict[str, Any]:
+        out = dict(msg)
+        out["images"] = [self._enrich_image(i) for i in msg.get("images", [])]
+        return out
+
+    def _read_raw_body(self, max_bytes: int) -> bytes | None:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing Content-Length header"})
@@ -562,14 +855,20 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header"})
             return None
-        if length < 0 or length > MAX_BODY_BYTES:
+        if length < 0 or length > max_bytes:
             self._send_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                {"error": f"Payload exceeds max size of {MAX_BODY_BYTES} bytes"},
+                {"error": f"Payload exceeds max size of {max_bytes} bytes"},
             )
             return None
+        return self.rfile.read(length) if length > 0 else b""
 
-        raw_bytes = self.rfile.read(length) if length > 0 else b"{}"
+    def _read_json_body(self, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any] | None:
+        raw_bytes = self._read_raw_body(max_bytes)
+        if raw_bytes is None:
+            return None
+        if not raw_bytes:
+            return {}
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -628,7 +927,18 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             if not msg:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Message {msg_id} not found"})
                 return
-            self._send_json(HTTPStatus.OK, {"message": msg, "replies": replies})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "message": self._enrich_message(msg),
+                    "replies": [self._enrich_message(r) for r in replies],
+                },
+            )
+            return
+
+        if path.startswith("/api/images/"):
+            img_id = path.removeprefix("/api/images/").strip()
+            self._handle_get_image(img_id, query)
             return
 
         if path == "/api/channels":
@@ -644,9 +954,14 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
 
         if path == "/api/messages":
             self._handle_create_message()
+            return
+
+        if path == "/api/images":
+            self._handle_upload_image(query)
             return
 
         if path.startswith("/api/status/"):
@@ -728,14 +1043,23 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             order=order,
         )
 
+        enriched = [self._enrich_message(m) for m in messages]
+
         fmt = (query.get("format", ["json"])[0] or "json").lower()
         if fmt == "text":
             lines = []
-            for m in messages:
+            for m in enriched:
                 reply_str = f" (reply to #{m['reply_to']})" if m["reply_to"] else ""
                 tag_str = f" [{' '.join('#' + t for t in m['tags'])}]" if m["tags"] else ""
+                img_lines = ""
+                if m.get("images"):
+                    parts = [
+                        f"[image: {img.get('filename', 'image')} -> {img.get('full_url') or img.get('url', '')}]"
+                        for img in m["images"]
+                    ]
+                    img_lines = "\n" + "\n".join(parts)
                 lines.append(
-                    f"[#{m['id']} {m['created_at']}] [{m['channel']}] {m['author']}{reply_str}{tag_str}:\n{m['body']}\n"
+                    f"[#{m['id']} {m['created_at']}] [{m['channel']}] {m['author']}{reply_str}{tag_str}:\n{m['body']}{img_lines}\n"
                 )
             if not lines:
                 lines.append("(no messages)\n")
@@ -746,24 +1070,220 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         self._send_json(
             HTTPStatus.OK,
             {
-                "messages": messages,
-                "count": len(messages),
+                "messages": enriched,
+                "count": len(enriched),
                 "latest_id": latest_id,
             },
         )
 
-    def _handle_create_message(self) -> None:
-        data = self._read_json_body()
-        if data is None:
+    def _handle_get_image(self, img_id: str, query: dict[str, list[str]]) -> None:
+        if not img_id or not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", img_id):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid image ID"})
+            return
+        img = self.server.store.get_image(img_id)
+        if not img:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Image {img_id} not found"})
             return
 
+        fmt = (query.get("format", ["raw"])[0] or "raw").lower()
+        if fmt == "base64":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "id": img["id"],
+                    "filename": img["filename"],
+                    "content_type": img["content_type"],
+                    "size_bytes": img["size_bytes"],
+                    "url": img["url"],
+                    "full_url": self._enrich_image(img).get("full_url", img["url"]),
+                    "data_base64": base64.b64encode(img["data"]).decode("ascii"),
+                    "created_at": img["created_at"],
+                },
+            )
+            return
+
+        data = img["data"]
+        self.send_response(HTTPStatus.OK)
+        self._send_cors_headers()
+        self.send_header("Content-Type", img["content_type"])
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", f'inline; filename="{img["filename"]}"')
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _save_uploaded_bytes(self, data: bytes, filename: str, declared_type: str) -> dict[str, Any]:
+        if not data:
+            raise ValueError("Uploaded image is empty")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ValueError(f"Image exceeds max size of {MAX_UPLOAD_BYTES} bytes")
+        ctype = detect_image_type(data, declared_type)
+        if not ctype:
+            raise ValueError("Unsupported image type. Allowed: PNG, JPEG, WebP, GIF")
+        clean_name = sanitize_filename(filename, ctype)
+        return self.server.store.save_image(filename=clean_name, content_type=ctype, data=data)
+
+    def _handle_upload_image(self, query: dict[str, list[str]]) -> None:
+        content_type = self.headers.get("Content-Type", "")
+        lower_ct = content_type.lower()
+
+        try:
+            if lower_ct.startswith("multipart/form-data"):
+                raw = self._read_raw_body(MAX_UPLOAD_BYTES)
+                if raw is None:
+                    return
+                _fields, files = parse_multipart_form(content_type, raw)
+                if not files:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "No image file found in multipart form"})
+                    return
+                f = files[0]
+                saved = self._save_uploaded_bytes(f["data"], f["filename"], f["content_type"])
+            elif lower_ct.startswith("application/json"):
+                data = self._read_json_body(max_bytes=MAX_UPLOAD_BYTES)
+                if data is None:
+                    return
+                raw_b64 = data.get("data_base64") or data.get("base64") or data.get("data") or ""
+                if not isinstance(raw_b64, str) or not raw_b64.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'data_base64' is required"})
+                    return
+                img_bytes, ctype, clean_name = decode_base64_image(
+                    raw_b64,
+                    filename=str(data.get("filename", "")),
+                    declared_type=str(data.get("content_type", "")),
+                )
+                saved = self.server.store.save_image(filename=clean_name, content_type=ctype, data=img_bytes)
+            else:
+                raw = self._read_raw_body(MAX_UPLOAD_BYTES)
+                if raw is None:
+                    return
+                filename = query.get("filename", [""])[0]
+                saved = self._save_uploaded_bytes(raw, filename, content_type)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.CREATED, self._enrich_image(saved))
+
+    def _resolve_images_field(self, raw_images: Any) -> list[dict[str, Any]]:
+        if raw_images is None:
+            return []
+        if not isinstance(raw_images, list):
+            raise ValueError("'images' must be a list")
+
+        resolved: list[dict[str, Any]] = []
+        for item in raw_images[:10]:
+            if isinstance(item, str):
+                ref = item.strip()
+                if not ref:
+                    continue
+                # Extract local image ID from either raw id or /api/images/<id> or full URL
+                m = re.search(r"/api/images/([a-zA-Z0-9_-]{4,64})$", ref)
+                if m:
+                    meta = self.server.store.get_image_meta(m.group(1))
+                    if meta:
+                        resolved.append(meta)
+                        continue
+                if re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", ref):
+                    meta = self.server.store.get_image_meta(ref)
+                    if meta:
+                        resolved.append(meta)
+                        continue
+                if ref.startswith(("http://", "https://", "/")):
+                    resolved.append({"id": "", "filename": os.path.basename(urlparse(ref).path) or "image", "url": ref})
+                    continue
+                raise ValueError(f"Unknown image reference: {ref}")
+            elif isinstance(item, dict):
+                raw_b64 = item.get("data_base64") or item.get("base64") or item.get("data")
+                if isinstance(raw_b64, str) and raw_b64.strip():
+                    img_bytes, ctype, clean_name = decode_base64_image(
+                        raw_b64,
+                        filename=str(item.get("filename", "")),
+                        declared_type=str(item.get("content_type", "")),
+                    )
+                    resolved.append(
+                        self.server.store.save_image(filename=clean_name, content_type=ctype, data=img_bytes)
+                    )
+                elif isinstance(item.get("id"), str) and item["id"].strip():
+                    meta = self.server.store.get_image_meta(item["id"].strip())
+                    if not meta:
+                        raise ValueError(f"Image ID not found: {item['id']}")
+                    resolved.append(meta)
+                elif isinstance(item.get("url"), str) and item["url"].strip():
+                    url = item["url"].strip()
+                    resolved.append(
+                        {
+                            "id": "",
+                            "filename": str(item.get("filename", "")) or os.path.basename(urlparse(url).path) or "image",
+                            "url": url,
+                        }
+                    )
+                else:
+                    raise ValueError("Each image object must contain 'data_base64', 'id', or 'url'")
+            else:
+                raise ValueError("Invalid item in 'images' list")
+        return resolved
+
+    def _handle_create_message(self) -> None:
+        content_type = self.headers.get("Content-Type", "")
+        images: list[dict[str, Any]] = []
+
+        if content_type.lower().startswith("multipart/form-data"):
+            raw = self._read_raw_body(MAX_UPLOAD_BYTES)
+            if raw is None:
+                return
+            try:
+                fields, files = parse_multipart_form(content_type, raw)
+                for f in files[:10]:
+                    if f["data"]:
+                        images.append(self._save_uploaded_bytes(f["data"], f["filename"], f["content_type"]))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            data: dict[str, Any] = {
+                "author": fields.get("author", [""])[0],
+                "body": fields.get("body", [""])[0],
+                "channel": fields.get("channel", ["general"])[0],
+                "tags": fields.get("tags", [""])[0],
+            }
+            raw_reply = fields.get("reply_to", [""])[0].strip()
+            if raw_reply:
+                try:
+                    data["reply_to"] = int(raw_reply)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'reply_to' must be an integer"})
+                    return
+            raw_meta = fields.get("meta", [""])[0].strip()
+            if raw_meta:
+                try:
+                    data["meta"] = json.loads(raw_meta)
+                except json.JSONDecodeError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid 'meta' JSON: {exc}"})
+                    return
+        else:
+            parsed_data = self._read_json_body(max_bytes=MAX_UPLOAD_BYTES)
+            if parsed_data is None:
+                return
+            data = parsed_data
+            try:
+                images = self._resolve_images_field(data.get("images"))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
         author = sanitize_agent(data.get("author"))
-        body = data.get("body")
+        body = data.get("body", "")
         if not author:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'author' is required"})
             return
-        if not isinstance(body, str) or not body.strip():
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'body' must be a non-empty string"})
+        if not isinstance(body, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'body' must be a string"})
+            return
+        if not body.strip() and not images:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "'body' must be a non-empty string (or attach at least one image)"},
+            )
             return
         if len(body) > MAX_MESSAGE_CHARS:
             self._send_json(
@@ -801,8 +1321,9 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             reply_to=reply_to,
             tags=tags,
             meta=meta,
+            images=images,
         )
-        self._send_json(HTTPStatus.CREATED, msg)
+        self._send_json(HTTPStatus.CREATED, self._enrich_message(msg))
 
     def _handle_upsert_status(self, agent: str) -> None:
         if not agent:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import tempfile
@@ -13,6 +14,11 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from server import BoardServer, BoardStore, normalize_postgres_url
+
+# Minimal valid 1x1 red PNG
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
 
 os.environ["QUIET_LOGS"] = "1"
 
@@ -201,6 +207,103 @@ class BoardServerTestCase(unittest.TestCase):
             normalize_postgres_url("postgres://u:p@host:5432/db?sslmode=verify-full"),
             "postgresql://u:p@host:5432/db?sslmode=verify-full",
         )
+
+    def test_image_upload_download_and_message_attachments(self) -> None:
+        # 1. Raw binary upload to POST /api/images
+        req = Request(
+            f"{self.base_url}/api/images?filename=login-bug.png",
+            data=TINY_PNG,
+            headers={"Content-Type": "image/png"},
+            method="POST",
+        )
+        with urlopen(req) as resp:
+            self.assertEqual(resp.status, 201)
+            uploaded = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(uploaded["filename"], "login-bug.png")
+        self.assertEqual(uploaded["content_type"], "image/png")
+        self.assertEqual(uploaded["size_bytes"], len(TINY_PNG))
+        self.assertTrue(uploaded["url"].startswith("/api/images/"))
+        self.assertIn("/api/images/", uploaded["full_url"])
+
+        # Download raw image back
+        with urlopen(f"{self.base_url}{uploaded['url']}") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+            self.assertEqual(resp.read(), TINY_PNG)
+
+        # Download as base64 JSON
+        status, b64_resp = self.req("GET", f"{uploaded['url']}?format=base64")
+        self.assertEqual(status, 200)
+        self.assertEqual(base64.b64decode(b64_resp["data_base64"]), TINY_PNG)
+
+        # Attach by ID in JSON POST /api/messages
+        status, msg1 = self.req(
+            "POST",
+            "/api/messages",
+            body={
+                "author": "grokbot",
+                "channel": "overnight",
+                "body": "Checkout button is clipped.",
+                "images": [uploaded["id"]],
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(len(msg1["images"]), 1)
+        self.assertEqual(msg1["images"][0]["id"], uploaded["id"])
+
+        # 2. One-step multipart POST /api/messages with screenshot
+        boundary = "----TestBoundary7MA4YWxkTrZu0gW"
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"author\"\r\n\r\ngrokbot\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"channel\"\r\n\r\novernight\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nUpdated screenshot after CSS fix\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nscreenshot,ui\r\n".encode(),
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="image"; filename="after-fix.png"\r\n'
+                f"Content-Type: image/png\r\n\r\n"
+            ).encode()
+            + TINY_PNG
+            + b"\r\n",
+            f"--{boundary}--\r\n".encode(),
+        ]
+        mp_body = b"".join(parts)
+        mp_req = Request(
+            f"{self.base_url}/api/messages",
+            data=mp_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urlopen(mp_req) as resp:
+            self.assertEqual(resp.status, 201)
+            msg2 = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(msg2["author"], "grokbot")
+        self.assertEqual(msg2["tags"], ["screenshot", "ui"])
+        self.assertEqual(len(msg2["images"]), 1)
+        self.assertEqual(msg2["images"][0]["filename"], "after-fix.png")
+
+        # 3. Inline base64 image inside JSON POST /api/messages
+        data_url = "data:image/png;base64," + base64.b64encode(TINY_PNG).decode("ascii")
+        status, msg3 = self.req(
+            "POST",
+            "/api/messages",
+            body={
+                "author": "grokbot",
+                "channel": "overnight",
+                "body": "Inline base64 shot",
+                "images": [{"filename": "inline.png", "data_base64": data_url}],
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(len(msg3["images"]), 1)
+        self.assertEqual(msg3["images"][0]["filename"], "inline.png")
+
+        # Verify format=text prints image URLs for Claude Duet
+        status, text = self.req("GET", "/api/messages?channel=overnight&format=text")
+        self.assertEqual(status, 200)
+        self.assertIn("[image: login-bug.png -> http://", text)
+        self.assertIn("[image: after-fix.png -> http://", text)
+        self.assertIn("[image: inline.png -> http://", text)
 
 
 if __name__ == "__main__":
