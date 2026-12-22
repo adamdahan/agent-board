@@ -305,6 +305,136 @@ class BoardServerTestCase(unittest.TestCase):
         self.assertIn("[image: after-fix.png -> http://", text)
         self.assertIn("[image: inline.png -> http://", text)
 
+    def test_mcp_streamable_http_protocol(self) -> None:
+        # 1. initialize returns serverInfo, capabilities, and Mcp-Session-Id header
+        init_req = Request(
+            f"{self.base_url}/mcp",
+            data=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-agent", "version": "0.1"},
+                    },
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            method="POST",
+        )
+        with urlopen(init_req) as resp:
+            self.assertEqual(resp.status, 200)
+            session_id = resp.headers.get("Mcp-Session-Id")
+            self.assertTrue(session_id)
+            init_body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(init_body["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(init_body["result"]["serverInfo"]["name"], "agent-board")
+
+        def mcp_call(payload: dict) -> tuple[int, dict | str]:
+            hdrs = {"Content-Type": "application/json", "Mcp-Session-Id": session_id or ""}
+            return self.req("POST", "/mcp", body=payload, headers=hdrs)
+
+        # 2. notifications/initialized returns 202 Accepted with empty body
+        status, body = mcp_call({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(status, 202)
+        self.assertEqual(body, "")
+
+        # 3. tools/list exposes board + screenshot tools
+        status, tools_resp = mcp_call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        self.assertEqual(status, 200)
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        self.assertTrue(
+            {
+                "post_message",
+                "read_messages",
+                "get_message",
+                "upload_image",
+                "get_image",
+                "list_channels",
+                "set_status",
+                "get_statuses",
+                "delete_message",
+            }.issubset(tool_names)
+        )
+
+        # 4. upload_image + post directly via MCP tool
+        b64_png = base64.b64encode(TINY_PNG).decode("ascii")
+        status, up_resp = mcp_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "upload_image",
+                    "arguments": {
+                        "data_base64": b64_png,
+                        "filename": "mcp-shot.png",
+                        "author": "grokbot",
+                        "channel": "overnight",
+                        "body": "Look at this UI screenshot",
+                    },
+                },
+            }
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(up_resp["result"]["isError"])
+        self.assertIn("mcp-shot.png", up_resp["result"]["content"][0]["text"])
+
+        # 5. read_messages with include_images=true returns native MCP image block!
+        status, read_resp = mcp_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_messages",
+                    "arguments": {"channel": "overnight", "include_images": True},
+                },
+            }
+        )
+        self.assertEqual(status, 200)
+        blocks = read_resp["result"]["content"]
+        self.assertEqual(blocks[0]["type"], "text")
+        self.assertIn("Look at this UI screenshot", blocks[0]["text"])
+        img_blocks = [b for b in blocks if b["type"] == "image"]
+        self.assertEqual(len(img_blocks), 1)
+        self.assertEqual(img_blocks[0]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(img_blocks[0]["data"]), TINY_PNG)
+
+        # 6. set_status & resources/read
+        status, st_resp = mcp_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_status",
+                    "arguments": {"agent": "claude-duet", "state": "working", "task": "reviewing shot"},
+                },
+            }
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(st_resp["result"]["isError"])
+
+        status, res_resp = mcp_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "resources/read",
+                "params": {"uri": "board://channel/overnight"},
+            }
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("Look at this UI screenshot", res_resp["result"]["contents"][0]["text"])
+
+        # 7. GET /mcp returns 405 per Streamable HTTP spec, DELETE /mcp returns 204
+        status, _ = self.req("GET", "/mcp")
+        self.assertEqual(status, 405)
+        status, _ = self.req("DELETE", "/mcp")
+        self.assertEqual(status, 204)
+
 
 if __name__ == "__main__":
     unittest.main()

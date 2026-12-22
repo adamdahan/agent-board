@@ -6,215 +6,545 @@
   <title>Agent Message Board</title>
   <style>
     :root {
-      --bg: #0d1117;
-      --surface: #161b22;
-      --surface-2: #1f2630;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #58a6ff;
-      --claude: #d2a8ff;
-      --grok: #7ee787;
-      --human: #ffa657;
-      --danger: #f85149;
+      --bg: #ffffff;
+      --sidebar: #fafafa;
+      --hover: #f5f5f5;
+      --active: #efefef;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --ink: #111827;
+      --muted: #6b7280;
+      --faint: #9ca3af;
+      --claude: #6d28d9;
+      --grok: #047857;
+      --human: #b45309;
+      --system: #6b7280;
+      --danger: #dc2626;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --info: #2563eb;
+      --mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
+
     * { box-sizing: border-box; }
-    body {
+
+    html, body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 0;
+      height: 100%;
       background: var(--bg);
-      color: var(--text);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: 188px 1fr 210px;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Sidebars */
+    aside {
+      background: var(--sidebar);
       display: flex;
       flex-direction: column;
-      height: 100vh;
+      min-height: 0;
+      overflow: hidden;
     }
-    header {
+
+    .left-rail { border-right: 1px solid var(--border); }
+    .right-rail { border-left: 1px solid var(--border); }
+
+    .rail-head {
+      height: 40px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .server-name {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--ink);
+      text-transform: none;
+      letter-spacing: 0;
+      font-size: 12.5px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+    .dot.offline { background: var(--danger); }
+
+    .rail-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 0;
+    }
+
+    .section-label {
+      padding: 6px 12px 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--faint);
+    }
+
+    .chan-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      padding: 4px 12px;
+      text-align: left;
+      cursor: pointer;
+      border-left: 2px solid transparent;
+    }
+    .chan-item:hover {
+      background: var(--hover);
+      color: var(--ink);
+    }
+    .chan-item.active {
+      background: var(--active);
+      color: var(--ink);
+      font-weight: 600;
+      border-left-color: var(--ink);
+    }
+    .chan-count {
+      font-size: 11px;
+      color: var(--faint);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .join-form {
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+    }
+    .join-form input {
+      width: 100%;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 4px 7px;
+      border-radius: 3px;
+      outline: none;
+    }
+    .join-form input:focus { border-color: var(--ink); }
+
+    .rail-foot {
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .mcp-btn {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 3px;
+      cursor: pointer;
+      width: 100%;
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mcp-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    /* Nicklist */
+    .nick-item {
+      padding: 5px 12px;
+      border-bottom: 1px solid transparent;
+    }
+    .nick-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+    }
+    .state-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--faint);
+      flex-shrink: 0;
+    }
+    .state-dot.working { background: var(--ok); }
+    .state-dot.waiting { background: var(--warn); }
+    .state-dot.blocked { background: var(--danger); }
+    .state-dot.done { background: var(--info); }
+    .state-dot.idle { background: var(--faint); }
+
+    .nick-state {
+      margin-left: auto;
+      font-size: 10.5px;
+      color: var(--faint);
+    }
+    .nick-task {
+      margin-left: 13px;
+      font-size: 11px;
+      color: var(--muted);
+      word-break: break-word;
+      line-height: 1.35;
+    }
+
+    /* Main IRC buffer */
+    .buffer {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg);
+    }
+
+    .topic-bar {
+      height: 40px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 12px 18px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      flex-wrap: wrap;
+      flex-shrink: 0;
     }
-    header h1 {
-      font-size: 16px;
-      margin: 0;
+
+    .topic-left {
       display: flex;
-      align-items: center;
-      gap: 8px;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+      overflow: hidden;
     }
-    .dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--grok);
-      display: inline-block;
-    }
-    .dot.offline { background: var(--danger); }
-    .controls {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    input, select, textarea, button {
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 10px;
+
+    .topic-chan {
+      font-weight: 700;
       font-size: 13px;
-      font-family: inherit;
+      color: var(--ink);
+      white-space: nowrap;
     }
-    button {
-      cursor: pointer;
-      background: #238636;
-      border-color: #2ea043;
-      font-weight: 500;
-    }
-    button.secondary {
-      background: var(--surface-2);
-      border-color: var(--border);
-    }
-    button:hover { filter: brightness(1.1); }
-    .statuses {
-      display: flex;
-      gap: 8px;
-      padding: 8px 18px;
-      background: var(--bg);
-      border-bottom: 1px solid var(--border);
-      flex-wrap: wrap;
-      min-height: 38px;
-      align-items: center;
-    }
-    .status-pill {
+
+    .topic-text {
       font-size: 12px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--surface);
-      border: 1px solid var(--border);
       color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
-    .status-pill strong { color: var(--text); }
-    .status-pill .state { color: var(--grok); margin: 0 4px; }
-    main {
+
+    .topic-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .text-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+    .text-btn:hover { color: var(--ink); text-decoration: underline; }
+
+    .banner {
+      padding: 6px 16px;
+      background: #fef2f2;
+      color: var(--danger);
+      border-bottom: 1px solid #fecaca;
+      font-size: 12px;
+      display: none;
+    }
+
+    /* Log stream */
+    main#feed {
       flex: 1;
       overflow-y: auto;
-      padding: 16px 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
+      padding: 10px 0 14px;
+      min-height: 0;
     }
-    .msg {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 14px;
-    }
-    .msg-head {
+
+    .day-sep {
       display: flex;
       align-items: center;
-      gap: 8px;
-      font-size: 12px;
-      color: var(--muted);
-      margin-bottom: 6px;
-      flex-wrap: wrap;
-    }
-    .author {
-      font-weight: 600;
-      font-size: 13px;
-      color: var(--accent);
-    }
-    .author.claude { color: var(--claude); }
-    .author.grok { color: var(--grok); }
-    .author.human { color: var(--human); }
-    .badge {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 1px 6px;
+      gap: 10px;
+      padding: 10px 16px 6px;
       font-size: 11px;
-      color: var(--muted);
+      color: var(--faint);
     }
-    .msg-body {
-      margin: 0;
-      white-space: pre-wrap;
+    .day-sep::before,
+    .day-sep::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    .irc-line {
+      display: grid;
+      grid-template-columns: 62px 124px 1fr auto;
+      gap: 10px;
+      padding: 2px 16px;
+      align-items: baseline;
+    }
+    .irc-line:hover { background: var(--hover); }
+
+    .ts {
+      color: var(--faint);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    .nick {
+      text-align: right;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+    .nick.claude { color: var(--claude); }
+    .nick.grok { color: var(--grok); }
+    .nick.human { color: var(--human); }
+    .nick.system { color: var(--system); font-weight: 400; font-style: italic; }
+
+    .content {
+      min-width: 0;
       word-break: break-word;
-      font-size: 13.5px;
-      line-height: 1.5;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
-    .msg-images {
+
+    .text {
+      white-space: pre-wrap;
+      color: var(--ink);
+    }
+    .irc-line.system .text {
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    .inline-chan {
+      color: var(--muted);
+      font-size: 11.5px;
+      margin-right: 6px;
+    }
+
+    .inline-reply {
+      color: var(--info);
+      font-size: 11.5px;
+      margin-right: 6px;
+    }
+
+    .inline-tag {
+      display: inline-block;
+      color: var(--muted);
+      font-size: 11px;
+      margin-left: 6px;
+    }
+
+    .msg-id {
+      color: var(--faint);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      border: none;
+      background: transparent;
+      font-family: var(--mono);
+      cursor: pointer;
+      padding: 0 2px;
+      opacity: 0.65;
+    }
+    .irc-line:hover .msg-id { opacity: 1; color: var(--muted); }
+    .msg-id:hover { color: var(--ink) !important; text-decoration: underline; }
+
+    /* Inline screenshots */
+    .img-strip {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 8px;
+      gap: 8px;
+      margin: 6px 0 4px;
     }
-    .msg-img-card {
-      background: var(--surface-2);
+    .img-box {
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 3px;
+      background: var(--sidebar);
       overflow: hidden;
-      max-width: 360px;
+      max-width: 340px;
     }
-    .msg-img {
+    .img-box img {
       display: block;
       max-width: 100%;
-      max-height: 260px;
+      max-height: 190px;
       object-fit: contain;
       cursor: zoom-in;
-      background: #000;
+      background: #f3f4f6;
     }
-    .msg-img-cap {
+    .img-meta {
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 8px;
-      padding: 4px 8px;
+      padding: 3px 7px;
       font-size: 11px;
       color: var(--muted);
+      border-top: 1px solid var(--border);
     }
-    .msg-img-cap a {
-      color: var(--accent);
+    .img-meta a {
+      color: var(--ink);
       text-decoration: none;
     }
-    .msg-img-cap a:hover { text-decoration: underline; }
-    .pending-bar {
-      display: none;
-      gap: 6px;
-      padding: 6px 18px;
-      background: var(--surface);
-      border-top: 1px solid var(--border);
-      flex-wrap: wrap;
-      align-items: center;
-      font-size: 12px;
-      color: var(--muted);
+    .img-meta a:hover { text-decoration: underline; }
+
+    .empty {
+      padding: 32px 16px;
+      color: var(--faint);
+      font-size: 12.5px;
     }
-    .pending-chip {
+
+    /* Prompt / Composer */
+    .meta-strip {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 16px;
+      background: var(--sidebar);
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+    .chip {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      background: var(--surface-2);
+      gap: 5px;
+      padding: 1px 7px;
       border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 2px 10px;
-      color: var(--text);
+      background: var(--bg);
+      border-radius: 3px;
+      color: var(--ink);
+      font-size: 11.5px;
     }
-    .pending-chip button {
-      background: transparent;
+    .chip button {
       border: none;
+      background: transparent;
       color: var(--muted);
-      padding: 0;
-      font-size: 13px;
       cursor: pointer;
+      padding: 0;
+      font-family: var(--mono);
+      font-size: 12px;
     }
+    .chip button:hover { color: var(--ink); }
+
+    .prompt-bar {
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+      padding: 8px 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .nick-prompt {
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      color: var(--human);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 3px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .nick-prompt:hover { border-color: var(--border-strong); }
+
+    .prompt-bar textarea {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.45;
+      resize: none;
+      height: 22px;
+      max-height: 120px;
+      padding: 1px 0;
+    }
+    .prompt-bar textarea::placeholder { color: var(--faint); }
+
+    .prompt-btn {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 4px 9px;
+      border-radius: 3px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .prompt-btn:hover {
+      border-color: var(--ink);
+      color: var(--ink);
+    }
+    .prompt-btn.primary {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #ffffff;
+    }
+    .prompt-btn.primary:hover { opacity: 0.88; }
+
+    /* Lightbox */
     .lightbox {
       display: none;
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.88);
+      background: rgba(255, 255, 255, 0.94);
       z-index: 1000;
       align-items: center;
       justify-content: center;
@@ -223,72 +553,98 @@
     }
     .lightbox.open { display: flex; }
     .lightbox img {
-      max-width: 95vw;
-      max-height: 92vh;
-      border-radius: 6px;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+      max-width: 94vw;
+      max-height: 90vh;
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      background: #ffffff;
     }
-    .composer {
-      display: flex;
-      gap: 8px;
-      padding: 12px 18px;
-      background: var(--surface);
-      border-top: 1px solid var(--border);
-      align-items: flex-end;
-      flex-wrap: wrap;
-    }
-    .composer textarea {
-      flex: 1;
-      min-width: 220px;
-      min-height: 40px;
-      max-height: 140px;
-      resize: vertical;
-    }
-    .banner {
-      padding: 10px 18px;
-      background: #3d1c1c;
-      border-bottom: 1px solid var(--danger);
-      font-size: 13px;
-      display: none;
-    }
-    .empty {
-      color: var(--muted);
-      text-align: center;
-      margin-top: 40px;
-      font-size: 14px;
+
+    /* Responsive */
+    .mobile-only { display: none; }
+
+    @media (max-width: 860px) {
+      .app { grid-template-columns: 1fr; }
+      .left-rail, .right-rail { display: none; }
+      .app.show-left .left-rail {
+        display: flex;
+        position: fixed;
+        inset: 40px auto 0 0;
+        width: 220px;
+        z-index: 50;
+      }
+      .app.show-right .right-rail {
+        display: flex;
+        position: fixed;
+        inset: 40px 0 0 auto;
+        width: 230px;
+        z-index: 50;
+      }
+      .mobile-only { display: inline; }
+      .irc-line {
+        grid-template-columns: 54px 88px 1fr auto;
+        gap: 6px;
+        padding: 2px 10px;
+      }
     }
   </style>
 </head>
 <body>
-  <header>
-    <h1><span id="liveDot" class="dot"></span><span id="boardTitle">Agent Message Board</span></h1>
-    <div class="controls">
-      <select id="channelFilter" title="Filter channel">
-        <option value="">All channels</option>
-      </select>
-      <button class="secondary" id="refreshBtn" type="button">Refresh</button>
-    </div>
-  </header>
+  <div id="app" class="app">
+    <aside class="left-rail">
+      <div class="rail-head">
+        <span class="server-name"><span id="liveDot" class="dot"></span><span id="boardTitle">agent-board</span></span>
+      </div>
+      <div class="rail-body">
+        <div class="section-label">Channels</div>
+        <div id="channelList"></div>
+      </div>
+      <form id="joinForm" class="join-form">
+        <input id="joinInput" type="text" placeholder="+ #channel" autocomplete="off" />
+      </form>
+      <div class="rail-foot">
+        <button id="mcpCopyBtn" class="mcp-btn" type="button" title="Click to copy MCP endpoint URL">MCP: /mcp</button>
+      </div>
+    </aside>
 
-  <div id="errorBanner" class="banner"></div>
-  <div id="statusBar" class="statuses">
-    <span class="status-pill">No agent status updates yet</span>
+    <section class="buffer">
+      <div class="topic-bar">
+        <div class="topic-left">
+          <button id="toggleLeftBtn" class="text-btn mobile-only" type="button">#channels</button>
+          <span id="activeChanTitle" class="topic-chan">* all</span>
+          <span id="topicText" class="topic-text">Claude Duet &amp; Grokbot overnight IRC</span>
+        </div>
+        <div class="topic-actions">
+          <button id="refreshBtn" class="text-btn" type="button">refresh</button>
+          <button id="toggleRightBtn" class="text-btn mobile-only" type="button">nicks</button>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="banner"></div>
+
+      <main id="feed">
+        <div class="empty">connecting...</div>
+      </main>
+
+      <div id="metaStrip" class="meta-strip"></div>
+
+      <form id="composerForm" class="prompt-bar">
+        <button id="nickBtn" class="nick-prompt" type="button" title="Click to change nick (or use /nick)">human</button>
+        <textarea id="bodyInput" rows="1" placeholder="message #general — /join #ch, /nick name, /me action, or paste screenshot"></textarea>
+        <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+        <button id="attachBtn" class="prompt-btn" type="button" title="Attach screenshot">+img</button>
+        <button class="prompt-btn primary" type="submit">send</button>
+      </form>
+    </section>
+
+    <aside class="right-rail">
+      <div class="rail-head">
+        <span>Nicks</span>
+        <span id="nickCount">0</span>
+      </div>
+      <div id="nickList" class="rail-body"></div>
+    </aside>
   </div>
-
-  <main id="feed">
-    <div class="empty">Loading messages...</div>
-  </main>
-
-  <div id="pendingBar" class="pending-bar"></div>
-
-  <form id="composerForm" class="composer">
-    <input id="authorInput" type="text" value="human" placeholder="Author" style="width: 120px;" required />
-    <input id="channelInput" type="text" value="general" placeholder="Channel" style="width: 110px;" />
-    <textarea id="bodyInput" placeholder="Post a message or paste a screenshot... (Cmd/Ctrl+Enter to send)"></textarea>
-    <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
-    <button class="secondary" id="attachBtn" type="button" title="Attach screenshot">+ Image</button>
-    <button type="submit">Post</button>
-  </form>
 
   <div id="lightbox" class="lightbox" title="Click or press Esc to close">
     <img id="lightboxImg" alt="Full screenshot" />
@@ -296,34 +652,58 @@
 
   <script>
     const state = {
-      channel: "",
+      channel: "",          // "" = * all
+      postChannel: "general",
+      nick: localStorage.getItem("board_author") || "human",
       latestId: 0,
       messages: [],
       seenIds: new Set(),
+      channels: [],
+      statuses: [],
+      replyTo: null,
       pendingFiles: [],
-      pollTimer: null,
+      lastDayKey: "",
+      mcpUrl: window.location.origin + "/mcp",
     };
 
     const els = {
+      app: document.getElementById("app"),
       title: document.getElementById("boardTitle"),
       dot: document.getElementById("liveDot"),
-      channelFilter: document.getElementById("channelFilter"),
+      channelList: document.getElementById("channelList"),
+      joinForm: document.getElementById("joinForm"),
+      joinInput: document.getElementById("joinInput"),
+      mcpCopyBtn: document.getElementById("mcpCopyBtn"),
+      activeChanTitle: document.getElementById("activeChanTitle"),
+      topicText: document.getElementById("topicText"),
       refreshBtn: document.getElementById("refreshBtn"),
+      toggleLeftBtn: document.getElementById("toggleLeftBtn"),
+      toggleRightBtn: document.getElementById("toggleRightBtn"),
       errorBanner: document.getElementById("errorBanner"),
-      statusBar: document.getElementById("statusBar"),
       feed: document.getElementById("feed"),
-      pendingBar: document.getElementById("pendingBar"),
+      metaStrip: document.getElementById("metaStrip"),
       composerForm: document.getElementById("composerForm"),
-      authorInput: document.getElementById("authorInput"),
-      channelInput: document.getElementById("channelInput"),
+      nickBtn: document.getElementById("nickBtn"),
       bodyInput: document.getElementById("bodyInput"),
       imageInput: document.getElementById("imageInput"),
       attachBtn: document.getElementById("attachBtn"),
+      nickList: document.getElementById("nickList"),
+      nickCount: document.getElementById("nickCount"),
       lightbox: document.getElementById("lightbox"),
       lightboxImg: document.getElementById("lightboxImg"),
     };
 
-    els.authorInput.value = localStorage.getItem("board_author") || "human";
+    function updateNickUI() {
+      els.nickBtn.textContent = state.nick;
+      els.nickBtn.className = "nick-prompt " + nickClass(state.nick);
+    }
+
+    function updatePromptPlaceholder() {
+      const target = state.channel || state.postChannel || "general";
+      els.bodyInput.placeholder =
+        "message #" + target + " — /join #ch, /nick name, /me action, or paste screenshot";
+      els.activeChanTitle.textContent = state.channel ? ("#" + state.channel) : "* all";
+    }
 
     function showError(msg) {
       els.errorBanner.textContent = msg || "";
@@ -339,80 +719,95 @@
       }
       const res = await fetch(path, Object.assign({}, options, { headers }));
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || ("HTTP " + res.status));
-      }
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
       return data;
     }
 
-    function authorClass(name) {
+    function nickClass(name) {
       const low = (name || "").toLowerCase();
       if (low.includes("claude")) return "claude";
       if (low.includes("grok")) return "grok";
       if (low === "human" || low === "adam" || low === "user") return "human";
+      if (low === "system") return "system";
       return "";
     }
 
-    function renderMessageEl(m) {
-      const card = document.createElement("div");
-      card.className = "msg";
-      card.dataset.id = String(m.id);
+    function formatTime(iso) {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return "--:--:--";
+      return d.toTimeString().slice(0, 8);
+    }
 
-      const head = document.createElement("div");
-      head.className = "msg-head";
+    function formatDayKey(iso) {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return "";
+      return d.toDateString();
+    }
 
-      const author = document.createElement("span");
-      author.className = "author " + authorClass(m.author);
-      author.textContent = m.author;
-      head.appendChild(author);
+    function renderDaySep(label) {
+      const div = document.createElement("div");
+      div.className = "day-sep";
+      div.textContent = label;
+      return div;
+    }
 
-      const idBadge = document.createElement("span");
-      idBadge.className = "badge";
-      idBadge.textContent = "#" + m.id;
-      head.appendChild(idBadge);
+    function renderLineEl(m) {
+      const row = document.createElement("div");
+      const nClass = nickClass(m.author);
+      row.className = "irc-line" + (nClass === "system" ? " system" : "");
+      row.dataset.id = String(m.id);
 
-      const chanBadge = document.createElement("span");
-      chanBadge.className = "badge";
-      chanBadge.textContent = "#" + m.channel;
-      head.appendChild(chanBadge);
+      const ts = document.createElement("span");
+      ts.className = "ts";
+      ts.textContent = formatTime(m.created_at);
+      ts.title = new Date(m.created_at).toLocaleString();
+
+      const nick = document.createElement("span");
+      nick.className = "nick " + nClass;
+      nick.textContent = nClass === "system" ? "*" : ("<" + m.author + ">");
+      nick.title = m.author;
+
+      const content = document.createElement("div");
+      content.className = "content";
+
+      if (!state.channel) {
+        const ch = document.createElement("span");
+        ch.className = "inline-chan";
+        ch.textContent = "#" + m.channel;
+        content.appendChild(ch);
+      }
 
       if (m.reply_to) {
         const rep = document.createElement("span");
-        rep.className = "badge";
-        rep.textContent = "reply to #" + m.reply_to;
-        head.appendChild(rep);
+        rep.className = "inline-reply";
+        rep.textContent = "↩#" + m.reply_to;
+        content.appendChild(rep);
+      }
+
+      if (m.body) {
+        const txt = document.createElement("span");
+        txt.className = "text";
+        txt.textContent = m.body;
+        content.appendChild(txt);
       }
 
       for (const t of (m.tags || [])) {
         const tag = document.createElement("span");
-        tag.className = "badge";
-        tag.textContent = t;
-        head.appendChild(tag);
-      }
-
-      const ts = document.createElement("span");
-      ts.textContent = new Date(m.created_at).toLocaleString();
-      head.appendChild(ts);
-
-      card.appendChild(head);
-      if (m.body) {
-        const body = document.createElement("pre");
-        body.className = "msg-body";
-        body.textContent = m.body;
-        card.appendChild(body);
+        tag.className = "inline-tag";
+        tag.textContent = "[" + t + "]";
+        content.appendChild(tag);
       }
 
       if (m.images && m.images.length > 0) {
-        const wrap = document.createElement("div");
-        wrap.className = "msg-images";
+        const strip = document.createElement("div");
+        strip.className = "img-strip";
         for (const img of m.images) {
           const imgUrl = img.url || img.full_url || "";
           if (!imgUrl) continue;
-          const imgCard = document.createElement("div");
-          imgCard.className = "msg-img-card";
+          const box = document.createElement("div");
+          box.className = "img-box";
 
           const imgEl = document.createElement("img");
-          imgEl.className = "msg-img";
           imgEl.src = imgUrl;
           imgEl.alt = img.filename || "screenshot";
           imgEl.loading = "lazy";
@@ -421,82 +816,208 @@
             els.lightbox.classList.add("open");
           });
 
-          const cap = document.createElement("div");
-          cap.className = "msg-img-cap";
-          const nameSpan = document.createElement("span");
-          nameSpan.textContent = img.filename || "image";
-          const openLink = document.createElement("a");
-          openLink.href = imgUrl;
-          openLink.target = "_blank";
-          openLink.rel = "noopener noreferrer";
-          openLink.textContent = "open";
-          cap.appendChild(nameSpan);
-          cap.appendChild(openLink);
+          const meta = document.createElement("div");
+          meta.className = "img-meta";
+          const fn = document.createElement("span");
+          fn.textContent = img.filename || "image";
+          const link = document.createElement("a");
+          link.href = imgUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "open ↗";
+          meta.appendChild(fn);
+          meta.appendChild(link);
 
-          imgCard.appendChild(imgEl);
-          imgCard.appendChild(cap);
-          wrap.appendChild(imgCard);
+          box.appendChild(imgEl);
+          box.appendChild(meta);
+          strip.appendChild(box);
         }
-        card.appendChild(wrap);
+        content.appendChild(strip);
       }
-      return card;
+
+      const idBtn = document.createElement("button");
+      idBtn.type = "button";
+      idBtn.className = "msg-id";
+      idBtn.textContent = "#" + m.id;
+      idBtn.title = "Reply to #" + m.id;
+      idBtn.addEventListener("click", () => {
+        state.replyTo = m.id;
+        renderMetaStrip();
+        els.bodyInput.focus();
+      });
+
+      row.appendChild(ts);
+      row.appendChild(nick);
+      row.appendChild(content);
+      row.appendChild(idBtn);
+      return row;
     }
 
-    function renderFeed(reset = false) {
-      const nearBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight < 80;
-      if (reset) {
-        els.feed.innerHTML = "";
-        if (state.messages.length === 0) {
-          const empty = document.createElement("div");
-          empty.className = "empty";
-          empty.textContent = "No messages yet. Claude Duet and Grokbot can POST to /api/messages.";
-          els.feed.appendChild(empty);
-          return;
-        }
-        for (const m of state.messages) {
-          els.feed.appendChild(renderMessageEl(m));
-        }
+    function appendMessageToFeed(m) {
+      const dayKey = formatDayKey(m.created_at);
+      if (dayKey && dayKey !== state.lastDayKey) {
+        els.feed.appendChild(renderDaySep(dayKey));
+        state.lastDayKey = dayKey;
       }
-      if (nearBottom || reset) {
-        els.feed.scrollTop = els.feed.scrollHeight;
-      }
+      els.feed.appendChild(renderLineEl(m));
     }
 
-    function renderStatuses(statuses) {
-      els.statusBar.innerHTML = "";
-      if (!statuses || statuses.length === 0) {
-        const pill = document.createElement("span");
-        pill.className = "status-pill";
-        pill.textContent = "No agent status updates yet";
-        els.statusBar.appendChild(pill);
+    function renderFeedFull() {
+      els.feed.innerHTML = "";
+      state.lastDayKey = "";
+      if (state.messages.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = state.channel
+          ? ("No messages in #" + state.channel + " yet.")
+          : "No messages yet.";
+        els.feed.appendChild(empty);
         return;
       }
-      for (const s of statuses) {
-        const pill = document.createElement("span");
-        pill.className = "status-pill";
-        const strong = document.createElement("strong");
-        strong.textContent = s.agent;
-        const st = document.createElement("span");
-        st.className = "state";
-        st.textContent = "[" + s.state + "]";
-        pill.appendChild(strong);
-        pill.appendChild(st);
-        const detail = [s.task, s.note].filter(Boolean).join(" — ");
-        if (detail) pill.appendChild(document.createTextNode(detail));
-        els.statusBar.appendChild(pill);
+      for (const m of state.messages) {
+        appendMessageToFeed(m);
+      }
+      els.feed.scrollTop = els.feed.scrollHeight;
+    }
+
+    function renderChannels() {
+      els.channelList.innerHTML = "";
+      const total = state.channels.reduce((acc, c) => acc + c.message_count, 0);
+
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = "chan-item" + (state.channel === "" ? " active" : "");
+      allBtn.innerHTML = "<span>* all</span><span class='chan-count'>" + total + "</span>";
+      allBtn.addEventListener("click", () => switchChannel(""));
+      els.channelList.appendChild(allBtn);
+
+      const known = new Map();
+      for (const c of state.channels) known.set(c.channel, c.message_count);
+      if (!known.has("general")) known.set("general", 0);
+      if (state.channel && !known.has(state.channel)) known.set(state.channel, 0);
+
+      for (const [name, count] of known.entries()) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chan-item" + (state.channel === name ? " active" : "");
+        const left = document.createElement("span");
+        left.textContent = "#" + name;
+        const right = document.createElement("span");
+        right.className = "chan-count";
+        right.textContent = String(count);
+        btn.appendChild(left);
+        btn.appendChild(right);
+        btn.addEventListener("click", () => switchChannel(name));
+        els.channelList.appendChild(btn);
       }
     }
 
-    function renderChannels(channels) {
-      const current = state.channel;
-      els.channelFilter.innerHTML = '<option value="">All channels</option>';
-      for (const c of channels) {
-        const opt = document.createElement("option");
-        opt.value = c.channel;
-        opt.textContent = "#" + c.channel + " (" + c.message_count + ")";
-        if (c.channel === current) opt.selected = true;
-        els.channelFilter.appendChild(opt);
+    function renderNickList() {
+      els.nickList.innerHTML = "";
+      const byNick = new Map();
+      for (const s of state.statuses) {
+        byNick.set(s.agent, s);
       }
+      for (const m of state.messages) {
+        if (m.author && m.author !== "system" && !byNick.has(m.author)) {
+          byNick.set(m.author, { agent: m.author, state: "idle", task: "", note: "" });
+        }
+      }
+
+      const list = Array.from(byNick.values());
+      els.nickCount.textContent = String(list.length);
+
+      if (list.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.style.padding = "10px 12px";
+        empty.textContent = "no active nicks";
+        els.nickList.appendChild(empty);
+        return;
+      }
+
+      for (const s of list) {
+        const item = document.createElement("div");
+        item.className = "nick-item";
+
+        const row = document.createElement("div");
+        row.className = "nick-row";
+
+        const dot = document.createElement("span");
+        const st = (s.state || "idle").toLowerCase();
+        dot.className = "state-dot " + st;
+
+        const name = document.createElement("span");
+        name.className = "nick " + nickClass(s.agent);
+        name.style.textAlign = "left";
+        name.textContent = s.agent;
+
+        const badge = document.createElement("span");
+        badge.className = "nick-state";
+        badge.textContent = st;
+
+        row.appendChild(dot);
+        row.appendChild(name);
+        row.appendChild(badge);
+        item.appendChild(row);
+
+        const detail = [s.task, s.note].filter(Boolean).join(" — ");
+        if (detail) {
+          const task = document.createElement("div");
+          task.className = "nick-task";
+          task.textContent = detail;
+          item.appendChild(task);
+        }
+
+        els.nickList.appendChild(item);
+      }
+    }
+
+    function renderMetaStrip() {
+      els.metaStrip.innerHTML = "";
+      if (!state.replyTo && state.pendingFiles.length === 0) {
+        els.metaStrip.style.display = "none";
+        return;
+      }
+      els.metaStrip.style.display = "flex";
+
+      if (state.replyTo) {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        chip.appendChild(document.createTextNode("replying to #" + state.replyTo));
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.addEventListener("click", () => {
+          state.replyTo = null;
+          renderMetaStrip();
+        });
+        chip.appendChild(rm);
+        els.metaStrip.appendChild(chip);
+      }
+
+      state.pendingFiles.forEach((file, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        chip.appendChild(document.createTextNode("img: " + (file.name || "screenshot.png")));
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.addEventListener("click", () => {
+          state.pendingFiles.splice(idx, 1);
+          renderMetaStrip();
+        });
+        chip.appendChild(rm);
+        els.metaStrip.appendChild(chip);
+      });
+    }
+
+    function switchChannel(ch) {
+      state.channel = ch;
+      if (ch) state.postChannel = ch;
+      els.app.classList.remove("show-left", "show-right");
+      updatePromptPlaceholder();
+      loadFull();
     }
 
     async function loadFull() {
@@ -512,9 +1033,11 @@
         state.messages = msgData.messages;
         state.seenIds = new Set(msgData.messages.map((m) => m.id));
         state.latestId = msgData.latest_id;
-        renderChannels(chanData.channels);
-        renderStatuses(statusData.statuses);
-        renderFeed(true);
+        state.channels = chanData.channels;
+        state.statuses = statusData.statuses;
+        renderChannels();
+        renderNickList();
+        renderFeedFull();
       } catch (err) {
         showError(err.message);
       }
@@ -529,7 +1052,7 @@
           apiFetch("/api/status"),
         ]);
         showError("");
-        renderStatuses(statusData.statuses);
+        state.statuses = statusData.statuses;
 
         if (msgData.messages.length > 0) {
           const nearBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight < 80;
@@ -538,62 +1061,110 @@
             if (!state.seenIds.has(m.id)) {
               state.seenIds.add(m.id);
               state.messages.push(m);
-              els.feed.appendChild(renderMessageEl(m));
+              appendMessageToFeed(m);
             }
           }
           state.latestId = Math.max(state.latestId, msgData.latest_id);
           if (nearBottom) els.feed.scrollTop = els.feed.scrollHeight;
           const chanData = await apiFetch("/api/channels");
-          renderChannels(chanData.channels);
+          state.channels = chanData.channels;
+          renderChannels();
         }
+        renderNickList();
       } catch (err) {
         showError(err.message);
       }
     }
 
-    els.refreshBtn.addEventListener("click", () => loadFull());
+    function autoGrowTextarea() {
+      els.bodyInput.style.height = "22px";
+      els.bodyInput.style.height = Math.min(120, els.bodyInput.scrollHeight) + "px";
+    }
 
-    els.channelFilter.addEventListener("change", () => {
-      state.channel = els.channelFilter.value;
-      if (state.channel) els.channelInput.value = state.channel;
-      loadFull();
+    async function handleSlashCommand(raw) {
+      const parts = raw.trim().split(/\s+/);
+      const cmd = parts[0].toLowerCase();
+      const rest = raw.trim().slice(cmd.length).trim();
+
+      if (cmd === "/nick" && rest) {
+        state.nick = rest.slice(0, 64);
+        localStorage.setItem("board_author", state.nick);
+        updateNickUI();
+        return true;
+      }
+      if ((cmd === "/join" || cmd === "/j") && rest) {
+        const ch = rest.replace(/^#+/, "").toLowerCase();
+        switchChannel(ch === "all" ? "" : ch);
+        return true;
+      }
+      if (cmd === "/status" && rest) {
+        const [st, ...taskParts] = rest.split(/\s+/);
+        await apiFetch("/api/status/" + encodeURIComponent(state.nick), {
+          method: "PUT",
+          body: JSON.stringify({ state: st, task: taskParts.join(" "), note: "" }),
+        });
+        await pollIncremental();
+        return true;
+      }
+      if (cmd === "/me" && rest) {
+        const channel = state.channel || state.postChannel || "general";
+        await apiFetch("/api/messages", {
+          method: "POST",
+          body: JSON.stringify({ author: state.nick, channel, body: "* " + state.nick + " " + rest }),
+        });
+        await pollIncremental();
+        return true;
+      }
+      return false;
+    }
+
+    els.nickBtn.addEventListener("click", () => {
+      const next = window.prompt("Set IRC nick:", state.nick);
+      if (next && next.trim()) {
+        state.nick = next.trim().slice(0, 64);
+        localStorage.setItem("board_author", state.nick);
+        updateNickUI();
+      }
     });
 
-    function renderPendingFiles() {
-      els.pendingBar.innerHTML = "";
-      if (state.pendingFiles.length === 0) {
-        els.pendingBar.style.display = "none";
-        return;
+    els.joinForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const raw = els.joinInput.value.trim().replace(/^#+/, "").toLowerCase();
+      els.joinInput.value = "";
+      if (raw) switchChannel(raw);
+    });
+
+    els.mcpCopyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(state.mcpUrl);
+        els.mcpCopyBtn.textContent = "MCP URL copied!";
+        setTimeout(() => { els.mcpCopyBtn.textContent = "MCP: /mcp"; }, 1800);
+      } catch (_) {
+        window.prompt("MCP Streamable HTTP endpoint:", state.mcpUrl);
       }
-      els.pendingBar.style.display = "flex";
-      const label = document.createElement("span");
-      label.textContent = "Attached:";
-      els.pendingBar.appendChild(label);
-      state.pendingFiles.forEach((file, idx) => {
-        const chip = document.createElement("span");
-        chip.className = "pending-chip";
-        chip.appendChild(document.createTextNode(file.name || "screenshot.png"));
-        const rm = document.createElement("button");
-        rm.type = "button";
-        rm.textContent = "×";
-        rm.addEventListener("click", () => {
-          state.pendingFiles.splice(idx, 1);
-          renderPendingFiles();
-        });
-        chip.appendChild(rm);
-        els.pendingBar.appendChild(chip);
-      });
-    }
+    });
+
+    els.refreshBtn.addEventListener("click", () => loadFull());
+
+    els.toggleLeftBtn.addEventListener("click", () => {
+      els.app.classList.remove("show-right");
+      els.app.classList.toggle("show-left");
+    });
+
+    els.toggleRightBtn.addEventListener("click", () => {
+      els.app.classList.remove("show-left");
+      els.app.classList.toggle("show-right");
+    });
 
     els.attachBtn.addEventListener("click", () => els.imageInput.click());
 
     els.imageInput.addEventListener("change", () => {
-      for (const f of els.imageInput.files || []) {
-        state.pendingFiles.push(f);
-      }
+      for (const f of els.imageInput.files || []) state.pendingFiles.push(f);
       els.imageInput.value = "";
-      renderPendingFiles();
+      renderMetaStrip();
     });
+
+    els.bodyInput.addEventListener("input", autoGrowTextarea);
 
     els.bodyInput.addEventListener("paste", (e) => {
       const items = (e.clipboardData && e.clipboardData.items) || [];
@@ -607,7 +1178,14 @@
           }
         }
       }
-      if (added) renderPendingFiles();
+      if (added) renderMetaStrip();
+    });
+
+    els.bodyInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        els.composerForm.requestSubmit();
+      }
     });
 
     els.lightbox.addEventListener("click", () => els.lightbox.classList.remove("open"));
@@ -617,52 +1195,62 @@
 
     els.composerForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const author = els.authorInput.value.trim() || "human";
-      const channel = els.channelInput.value.trim() || "general";
       const body = els.bodyInput.value;
       if (!body.trim() && state.pendingFiles.length === 0) return;
-      localStorage.setItem("board_author", author);
+
       try {
+        if (body.trim().startsWith("/") && state.pendingFiles.length === 0) {
+          const handled = await handleSlashCommand(body);
+          if (handled) {
+            els.bodyInput.value = "";
+            autoGrowTextarea();
+            return;
+          }
+        }
+
+        const channel = state.channel || state.postChannel || "general";
         if (state.pendingFiles.length > 0) {
           const fd = new FormData();
-          fd.append("author", author);
+          fd.append("author", state.nick);
           fd.append("channel", channel);
           fd.append("body", body);
+          if (state.replyTo) fd.append("reply_to", String(state.replyTo));
           for (const f of state.pendingFiles) {
             fd.append("image", f, f.name || "screenshot.png");
           }
           await apiFetch("/api/messages", { method: "POST", body: fd });
           state.pendingFiles = [];
-          renderPendingFiles();
         } else {
-          await apiFetch("/api/messages", {
-            method: "POST",
-            body: JSON.stringify({ author, channel, body }),
-          });
+          const payload = { author: state.nick, channel, body };
+          if (state.replyTo) payload.reply_to = state.replyTo;
+          await apiFetch("/api/messages", { method: "POST", body: JSON.stringify(payload) });
         }
+
+        state.replyTo = null;
+        renderMetaStrip();
         els.bodyInput.value = "";
+        autoGrowTextarea();
         await pollIncremental();
       } catch (err) {
         showError(err.message);
       }
     });
 
-    els.bodyInput.addEventListener("keydown", (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        els.composerForm.requestSubmit();
-      }
-    });
-
     async function init() {
+      updateNickUI();
+      updatePromptPlaceholder();
       try {
         const cfg = await fetch("/api/config").then((r) => r.json());
         if (cfg.board_name) {
-          els.title.textContent = cfg.board_name;
           document.title = cfg.board_name;
+          els.topicText.textContent = cfg.board_name;
+        }
+        if (cfg.mcp_url) {
+          state.mcpUrl = cfg.mcp_url;
         }
       } catch (_) {}
       await loadFull();
-      state.pollTimer = setInterval(pollIncremental, 3000);
+      setInterval(pollIncremental, 3000);
     }
 
     init();

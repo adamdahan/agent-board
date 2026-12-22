@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from mcp_handler import MCPHandler
+
 MAX_BODY_BYTES = 256 * 1024  # 256 KB max JSON payload
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB max image / multipart upload
 MAX_MESSAGE_CHARS = 100_000
@@ -786,6 +788,15 @@ class BoardServer(ThreadingHTTPServer):
         self.store = store
         self.board_name = board_name
         self.index_html_path = index_html_path or (BASE_DIR / "index.html")
+        self.mcp = MCPHandler(
+            store,
+            helpers={
+                "sanitize_channel": sanitize_channel,
+                "sanitize_agent": sanitize_agent,
+                "decode_base64_image": decode_base64_image,
+                "max_message_chars": MAX_MESSAGE_CHARS,
+            },
+        )
         super().__init__(server_address, BoardRequestHandler)
 
 
@@ -800,7 +811,11 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+        )
+        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
     def _send_json(self, status: int, payload: Any) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -896,12 +911,22 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
+            base = self._base_url()
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "board_name": self.server.board_name,
+                    "mcp_url": f"{base}/mcp" if base else "/mcp",
                 },
             )
+            return
+
+        if path == "/mcp":
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self._send_cors_headers()
+            self.send_header("Allow", "POST, DELETE, OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
 
         if path == "/":
@@ -910,6 +935,10 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 self._send_text(HTTPStatus.OK, html, content_type="text/html; charset=utf-8")
             else:
                 self._send_text(HTTPStatus.OK, "Agent Message Board API is running.\n")
+            return
+
+        if path == "/mcp":
+            self._handle_mcp_post()
             return
 
         if path == "/api/messages":
@@ -956,6 +985,10 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
 
+        if path == "/mcp":
+            self._handle_mcp_post()
+            return
+
         if path == "/api/messages":
             self._handle_create_message()
             return
@@ -986,6 +1019,13 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
+        if path == "/mcp":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if path.startswith("/api/messages/"):
             raw_id = path.removeprefix("/api/messages/")
             try:
@@ -1001,6 +1041,44 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def _handle_mcp_post(self) -> None:
+        raw_bytes = self._read_raw_body(MAX_UPLOAD_BYTES)
+        if raw_bytes is None:
+            return
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+            )
+            return
+
+        status, resp_payload, extra_headers = self.server.mcp.handle_payload(
+            payload,
+            base_url=self._base_url(),
+            session_id=self.headers.get("Mcp-Session-Id"),
+        )
+        if resp_payload is None:
+            self.send_response(status)
+            self._send_cors_headers()
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        data = json.dumps(resp_payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        for k, v in extra_headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _handle_list_messages(self, query: dict[str, list[str]]) -> None:
         channel = query.get("channel", [None])[0]
