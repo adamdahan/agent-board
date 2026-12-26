@@ -1246,9 +1246,13 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _write_sse(self, chunk: str) -> bool:
+    def _write_sse_chunk(self, chunk: str) -> bool:
         try:
-            self.wfile.write(chunk.encode("utf-8"))
+            encoded = chunk.encode("utf-8")
+            if not encoded:
+                return True
+            frame = f"{len(encoded):x}\r\n".encode("ascii") + encoded + b"\r\n"
+            self.wfile.write(frame)
             self.wfile.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1281,16 +1285,24 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
         # Subscribe BEFORE backlog query so no events are missed in the gap
         q = self.server.hub.subscribe()
         sent_ids: set[int] = set()
+        self.close_connection = True
+        headers_sent = False
         try:
-            self.send_response(HTTPStatus.OK)
-            self._send_cors_headers()
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache, no-transform")
-            self.send_header("Connection", "keep-alive")
-            self.send_header("X-Accel-Buffering", "no")
-            self.end_headers()
+            header_block = (
+                "HTTP/1.1 200 OK\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache, no-transform\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n"
+                "X-Accel-Buffering: no\r\n"
+                "\r\n"
+            )
+            self.wfile.write(header_block.encode("ascii"))
+            self.wfile.flush()
+            headers_sent = True
 
-            if not self._write_sse("retry: 3000\n: connected\n\n"):
+            if not self._write_sse_chunk("retry: 3000\n: connected\n\n"):
                 return
 
             if after_id is not None:
@@ -1303,7 +1315,7 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 for m in backlog:
                     sent_ids.add(m["id"])
                     payload = json.dumps(self._enrich_message(m), ensure_ascii=False)
-                    if not self._write_sse(f"id: {m['id']}\nevent: message\ndata: {payload}\n\n"):
+                    if not self._write_sse_chunk(f"id: {m['id']}\nevent: message\ndata: {payload}\n\n"):
                         return
 
             deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
@@ -1318,7 +1330,9 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 try:
                     event_type, payload_obj = q.get(timeout=wait_timeout)
                 except queue.Empty:
-                    if not self._write_sse(": keepalive\n\n"):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
+                    if not self._write_sse_chunk(": keepalive\n\n"):
                         return
                     continue
 
@@ -1336,14 +1350,20 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                     if len(sent_ids) > 1000:
                         sent_ids.clear()
                     data = json.dumps(self._enrich_message(payload_obj), ensure_ascii=False)
-                    if not self._write_sse(f"id: {msg_id}\nevent: message\ndata: {data}\n\n"):
+                    if not self._write_sse_chunk(f"id: {msg_id}\nevent: message\ndata: {data}\n\n"):
                         return
                 elif event_type == "status":
                     data = json.dumps(payload_obj, ensure_ascii=False)
-                    if not self._write_sse(f"event: status\ndata: {data}\n\n"):
+                    if not self._write_sse_chunk(f"event: status\ndata: {data}\n\n"):
                         return
         finally:
             self.server.hub.unsubscribe(q)
+            if headers_sent:
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
     def _handle_long_poll(self, query: dict[str, list[str]]) -> None:
         channel_raw = query.get("channel", [None])[0]
