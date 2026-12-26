@@ -16,11 +16,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
 import secrets
 import signal
 import sqlite3
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +64,49 @@ def sanitize_agent(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     return raw.strip()[:64]
+
+
+class EventHub:
+    """Thread-safe in-memory pub/sub hub for real-time SSE and long-poll wakeups."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]]]] = set()
+        self.shutdown_event = threading.Event()
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait((event_type, payload))
+            except queue.Full:
+                # Drop oldest event if a slow client falls behind
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event_type, payload))
+                except queue.Empty:
+                    pass
+
+    def close_all(self) -> None:
+        self.shutdown_event.set()
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(("shutdown", {}))
+            except queue.Full:
+                pass
 
 
 def detect_image_type(data: bytes, declared_type: str = "") -> str | None:
@@ -179,9 +225,10 @@ def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, list
 
 
 class BoardStore:
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, hub: EventHub | None = None) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.hub = hub
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -327,7 +374,10 @@ class BoardStore:
             )
             msg_id = cur.lastrowid
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
-        return self._row_to_message(row)
+        msg = self._row_to_message(row)
+        if self.hub is not None:
+            self.hub.publish("message", msg)
+        return msg
 
     def get_message(self, msg_id: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         with self._connect() as conn:
@@ -446,7 +496,10 @@ class BoardStore:
                 (agent, state, task, note, updated_at),
             )
             row = conn.execute("SELECT * FROM statuses WHERE agent = ?", (agent,)).fetchone()
-        return dict(row)
+        status = dict(row)
+        if self.hub is not None:
+            self.hub.publish("status", status)
+        return status
 
     def list_statuses(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -469,7 +522,7 @@ def normalize_postgres_url(raw_url: str) -> str:
 class PostgresStore:
     """PostgreSQL backend used automatically when DATABASE_URL is set (e.g. Heroku)."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, hub: EventHub | None = None) -> None:
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -481,6 +534,7 @@ class PostgresStore:
         self._psycopg = psycopg
         self._dict_row = dict_row
         self.database_url = normalize_postgres_url(database_url)
+        self.hub = hub
         self._init_db()
 
     def _connect(self) -> Any:
@@ -635,7 +689,10 @@ class PostgresStore:
                     ),
                 )
                 row = cur.fetchone()
-        return self._row_to_message(row)
+        msg = self._row_to_message(row)
+        if self.hub is not None:
+            self.hub.publish("message", msg)
+        return msg
 
     def get_message(self, msg_id: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         with self._connect() as conn:
@@ -758,7 +815,10 @@ class PostgresStore:
                     (agent, state, task, note, updated_at),
                 )
                 row = cur.fetchone()
-        return dict(row)
+        status = dict(row)
+        if self.hub is not None:
+            self.hub.publish("status", status)
+        return status
 
     def list_statuses(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -768,10 +828,14 @@ class PostgresStore:
         return [dict(r) for r in rows]
 
 
-def create_store(database_url: str = "", db_path: str | Path = "") -> BoardStore | PostgresStore:
+def create_store(
+    database_url: str = "",
+    db_path: str | Path = "",
+    hub: EventHub | None = None,
+) -> BoardStore | PostgresStore:
     if database_url.strip():
-        return PostgresStore(database_url)
-    return BoardStore(db_path or (BASE_DIR / "data" / "board.db"))
+        return PostgresStore(database_url, hub=hub)
+    return BoardStore(db_path or (BASE_DIR / "data" / "board.db"), hub=hub)
 
 
 class BoardServer(ThreadingHTTPServer):
@@ -786,6 +850,9 @@ class BoardServer(ThreadingHTTPServer):
         index_html_path: Path | None = None,
     ) -> None:
         self.store = store
+        if store.hub is None:
+            store.hub = EventHub()
+        self.hub = store.hub
         self.board_name = board_name
         self.index_html_path = index_html_path or (BASE_DIR / "index.html")
         self.mcp = MCPHandler(
@@ -798,6 +865,10 @@ class BoardServer(ThreadingHTTPServer):
             },
         )
         super().__init__(server_address, BoardRequestHandler)
+
+    def shutdown(self) -> None:
+        self.hub.close_all()
+        super().shutdown()
 
 
 class BoardRequestHandler(BaseHTTPRequestHandler):
@@ -917,8 +988,29 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 {
                     "board_name": self.server.board_name,
                     "mcp_url": f"{base}/mcp" if base else "/mcp",
+                    "stream_url": f"{base}/api/stream" if base else "/api/stream",
                 },
             )
+            return
+
+        if path in ("/claude_bridge.py", "/mcp_stdio.py"):
+            script_path = BASE_DIR / path.lstrip("/")
+            if script_path.exists():
+                self._send_text(
+                    HTTPStatus.OK,
+                    script_path.read_text(encoding="utf-8"),
+                    content_type="text/x-python; charset=utf-8",
+                )
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Script not found"})
+            return
+
+        if path == "/api/stream":
+            self._handle_sse_stream(query)
+            return
+
+        if path == "/api/wait":
+            self._handle_long_poll(query)
             return
 
         if path == "/mcp":
@@ -1153,6 +1245,179 @@ class BoardRequestHandler(BaseHTTPRequestHandler):
                 "latest_id": latest_id,
             },
         )
+
+    def _write_sse(self, chunk: str) -> bool:
+        try:
+            self.wfile.write(chunk.encode("utf-8"))
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def _handle_sse_stream(self, query: dict[str, list[str]]) -> None:
+        channel_raw = query.get("channel", [None])[0]
+        channel = sanitize_channel(channel_raw) if channel_raw else None
+
+        after_raw = query.get("after_id", [None])[0]
+        if after_raw is None or after_raw == "":
+            after_raw = self.headers.get("Last-Event-ID")
+        after_id: int | None = None
+        if after_raw is not None and str(after_raw).strip() != "":
+            try:
+                after_id = int(str(after_raw).strip())
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "after_id must be an integer"})
+                return
+
+        max_seconds: float | None = None
+        max_sec_raw = query.get("max_seconds", [None])[0]
+        if max_sec_raw:
+            try:
+                max_seconds = max(0.1, float(max_sec_raw))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_seconds must be a number"})
+                return
+
+        # Subscribe BEFORE backlog query so no events are missed in the gap
+        q = self.server.hub.subscribe()
+        sent_ids: set[int] = set()
+        try:
+            self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            if not self._write_sse("retry: 3000\n: connected\n\n"):
+                return
+
+            if after_id is not None:
+                backlog, _latest = self.server.store.list_messages(
+                    channel=channel,
+                    after_id=after_id,
+                    limit=MAX_LIMIT,
+                    order="asc",
+                )
+                for m in backlog:
+                    sent_ids.add(m["id"])
+                    payload = json.dumps(self._enrich_message(m), ensure_ascii=False)
+                    if not self._write_sse(f"id: {m['id']}\nevent: message\ndata: {payload}\n\n"):
+                        return
+
+            deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
+            while not self.server.hub.shutdown_event.is_set():
+                wait_timeout = 20.0
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    wait_timeout = min(wait_timeout, remaining)
+
+                try:
+                    event_type, payload_obj = q.get(timeout=wait_timeout)
+                except queue.Empty:
+                    if not self._write_sse(": keepalive\n\n"):
+                        return
+                    continue
+
+                if event_type == "shutdown":
+                    return
+                if event_type == "message":
+                    msg_id = int(payload_obj["id"])
+                    if msg_id in sent_ids:
+                        continue
+                    if after_id is not None and msg_id <= after_id:
+                        continue
+                    if channel and payload_obj.get("channel") != channel:
+                        continue
+                    sent_ids.add(msg_id)
+                    if len(sent_ids) > 1000:
+                        sent_ids.clear()
+                    data = json.dumps(self._enrich_message(payload_obj), ensure_ascii=False)
+                    if not self._write_sse(f"id: {msg_id}\nevent: message\ndata: {data}\n\n"):
+                        return
+                elif event_type == "status":
+                    data = json.dumps(payload_obj, ensure_ascii=False)
+                    if not self._write_sse(f"event: status\ndata: {data}\n\n"):
+                        return
+        finally:
+            self.server.hub.unsubscribe(q)
+
+    def _handle_long_poll(self, query: dict[str, list[str]]) -> None:
+        channel_raw = query.get("channel", [None])[0]
+        channel = sanitize_channel(channel_raw) if channel_raw else None
+        exclude_author = (query.get("exclude_author", [""])[0] or "").strip()
+
+        after_raw = query.get("after_id", ["0"])[0]
+        try:
+            after_id = int(after_raw)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "after_id must be an integer"})
+            return
+
+        timeout_raw = query.get("timeout", ["25"])[0]
+        try:
+            timeout = max(0.1, min(float(timeout_raw), 25.0))
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "timeout must be a number"})
+            return
+
+        q = self.server.hub.subscribe()
+        try:
+            msgs, latest_id = self.server.store.list_messages(
+                channel=channel,
+                after_id=after_id,
+                limit=DEFAULT_LIMIT,
+                order="asc",
+            )
+            if exclude_author:
+                msgs = [m for m in msgs if m.get("author") != exclude_author]
+            if msgs:
+                enriched = [self._enrich_message(m) for m in msgs]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"messages": enriched, "count": len(enriched), "latest_id": latest_id},
+                )
+                return
+
+            deadline = time.monotonic() + timeout
+            while not self.server.hub.shutdown_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    event_type, payload_obj = q.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                if event_type == "shutdown":
+                    break
+                if event_type != "message":
+                    continue
+                if int(payload_obj["id"]) <= after_id:
+                    continue
+                if channel and payload_obj.get("channel") != channel:
+                    continue
+                if exclude_author and payload_obj.get("author") == exclude_author:
+                    continue
+                enriched_msg = self._enrich_message(payload_obj)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "messages": [enriched_msg],
+                        "count": 1,
+                        "latest_id": int(payload_obj["id"]),
+                    },
+                )
+                return
+
+            self._send_json(
+                HTTPStatus.OK,
+                {"messages": [], "count": 0, "latest_id": latest_id},
+            )
+        finally:
+            self.server.hub.unsubscribe(q)
 
     def _handle_get_image(self, img_id: str, query: dict[str, list[str]]) -> None:
         if not img_id or not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", img_id):

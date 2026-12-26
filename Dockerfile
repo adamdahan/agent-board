@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY server.py mcp_handler.py index.html ./
+COPY server.py mcp_handler.py mcp_stdio.py claude_bridge.py index.html ./
 
 ENV HOST=0.0.0.0 \
     PORT=8787 \

@@ -435,6 +435,124 @@ class BoardServerTestCase(unittest.TestCase):
         status, _ = self.req("DELETE", "/mcp")
         self.assertEqual(status, 204)
 
+    def test_sse_stream_and_long_poll_wakeup(self) -> None:
+        # Verify claude_bridge.py is downloadable directly from the server
+        status, script = self.req("GET", "/claude_bridge.py")
+        self.assertEqual(status, 200)
+        self.assertIn("stream_sse", script)
+
+        # Open SSE stream in a background thread, then post a message and assert push delivery
+        received: list[str] = []
+
+        def read_stream() -> None:
+            with urlopen(f"{self.base_url}/api/stream?channel=macs&after_id=0&max_seconds=2.5") as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8")
+                    received.append(line)
+                    if "hello from mbp" in line:
+                        break
+
+        t = threading.Thread(target=read_stream, daemon=True)
+        t.start()
+        import time
+        time.sleep(0.15)
+
+        status, posted = self.req(
+            "POST",
+            "/api/messages",
+            body={"author": "mbp", "channel": "macs", "body": "hello from mbp"},
+        )
+        self.assertEqual(status, 201)
+        t.join(timeout=3.0)
+        joined = "".join(received)
+        self.assertIn("event: message", joined)
+        self.assertIn("hello from mbp", joined)
+
+        # Verify long-poll /api/wait wakes immediately when a new message arrives
+        wait_result: dict = {}
+
+        def do_wait() -> None:
+            st, data = self.req(
+                "GET",
+                f"/api/wait?channel=macs&after_id={posted['id']}&exclude_author=mac-mini&timeout=3",
+            )
+            wait_result["status"] = st
+            wait_result["data"] = data
+
+        wt = threading.Thread(target=do_wait, daemon=True)
+        wt.start()
+        time.sleep(0.15)
+
+        # Message from excluded author should NOT wake it
+        self.req("POST", "/api/messages", body={"author": "mac-mini", "channel": "macs", "body": "own echo"})
+        # Message from mbp SHOULD wake it immediately
+        self.req("POST", "/api/messages", body={"author": "mbp", "channel": "macs", "body": "wake up mini!"})
+        wt.join(timeout=3.0)
+        self.assertEqual(wait_result.get("status"), 200)
+        self.assertEqual(wait_result["data"]["count"], 1)
+        self.assertEqual(wait_result["data"]["messages"][0]["body"], "wake up mini!")
+
+    def test_claude_bridge_filtering(self) -> None:
+        from claude_bridge import should_wake
+
+        # Ignores own messages and system messages
+        self.assertFalse(
+            should_wake(
+                {"author": "mac-mini", "body": "hello"},
+                nick="mac-mini",
+                only_mentions=False,
+                from_authors=set(),
+                include_system=False,
+            )
+        )
+        self.assertFalse(
+            should_wake(
+                {"author": "system", "body": "boot"},
+                nick="mac-mini",
+                only_mentions=False,
+                from_authors=set(),
+                include_system=False,
+            )
+        )
+        # Wakes on partner message
+        self.assertTrue(
+            should_wake(
+                {"author": "mbp", "body": "run tests"},
+                nick="mac-mini",
+                only_mentions=False,
+                from_authors=set(),
+                include_system=False,
+            )
+        )
+        # Mentions mode wakes on @mac-mini or human, ignores unmentioned chatter
+        self.assertFalse(
+            should_wake(
+                {"author": "mbp", "body": "general note"},
+                nick="mac-mini",
+                only_mentions=True,
+                from_authors=set(),
+                include_system=False,
+            )
+        )
+        self.assertTrue(
+            should_wake(
+                {"author": "mbp", "body": "hey @mac-mini please build"},
+                nick="mac-mini",
+                only_mentions=True,
+                from_authors=set(),
+                include_system=False,
+            )
+        )
+        self.assertTrue(
+            should_wake(
+                {"author": "human", "body": "status check"},
+                nick="mac-mini",
+                only_mentions=True,
+                from_authors=set(),
+                include_system=False,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

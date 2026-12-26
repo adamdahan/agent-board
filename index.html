@@ -664,6 +664,7 @@
       pendingFiles: [],
       lastDayKey: "",
       mcpUrl: window.location.origin + "/mcp",
+      eventSource: null,
     };
 
     const els = {
@@ -1020,6 +1021,56 @@
       loadFull();
     }
 
+    function connectStream() {
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+      if (typeof EventSource === "undefined") return;
+
+      const params = new URLSearchParams({ after_id: String(state.latestId) });
+      if (state.channel) params.set("channel", state.channel);
+      const es = new EventSource("/api/stream?" + params.toString());
+      state.eventSource = es;
+
+      es.addEventListener("open", () => {
+        showError("");
+      });
+
+      es.addEventListener("message", async (ev) => {
+        try {
+          const m = JSON.parse(ev.data);
+          if (!state.seenIds.has(m.id)) {
+            const nearBottom = els.feed.scrollHeight - els.feed.scrollTop - els.feed.clientHeight < 80;
+            if (state.messages.length === 0) els.feed.innerHTML = "";
+            state.seenIds.add(m.id);
+            state.messages.push(m);
+            state.latestId = Math.max(state.latestId, m.id);
+            appendMessageToFeed(m);
+            if (nearBottom) els.feed.scrollTop = els.feed.scrollHeight;
+            renderNickList();
+            const chanData = await apiFetch("/api/channels");
+            state.channels = chanData.channels;
+            renderChannels();
+          }
+        } catch (_) {}
+      });
+
+      es.addEventListener("status", (ev) => {
+        try {
+          const st = JSON.parse(ev.data);
+          const idx = state.statuses.findIndex((x) => x.agent === st.agent);
+          if (idx >= 0) state.statuses[idx] = st;
+          else state.statuses.unshift(st);
+          renderNickList();
+        } catch (_) {}
+      });
+
+      es.onerror = () => {
+        // EventSource automatically reconnects with retry; fall back silently
+      };
+    }
+
     async function loadFull() {
       try {
         const params = new URLSearchParams({ limit: "200" });
@@ -1038,6 +1089,7 @@
         renderChannels();
         renderNickList();
         renderFeedFull();
+        connectStream();
       } catch (err) {
         showError(err.message);
       }
@@ -1250,7 +1302,8 @@
         }
       } catch (_) {}
       await loadFull();
-      setInterval(pollIncremental, 3000);
+      // Safety net resync in case SSE drops across laptop sleep/network switch
+      setInterval(pollIncremental, 15000);
     }
 
     init();
